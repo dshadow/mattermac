@@ -9,6 +9,7 @@ struct MessageRowView: View {
   let author: MattermostUser?
   let avatar: Data?
   let reactions: Set<MattermostReaction>
+  var emoji: MessageEmojiStore? = nil
 
   private var date: Date { Date(timeIntervalSince1970: Double(post.createAt) / 1_000) }
   private var name: String {
@@ -45,7 +46,7 @@ struct MessageRowView: View {
             Text("edited").font(.caption).foregroundStyle(.secondary)
           }
         }
-        MessageTextView(message: post.message)
+        MessageTextView(message: post.message, emoji: emoji)
           .foregroundStyle(post.isSystem ? .secondary : .primary)
         if !reactions.isEmpty {
           Text(reactions.map { ":\($0.emojiName):" }.sorted().joined(separator: " "))

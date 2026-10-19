@@ -55,7 +55,8 @@ struct MessageTimelineView: View {
                 grouped: MessagePresentation.groups(
                   post, after: index > 0 ? posts[index - 1] : nil),
                 author: realtime.authors[post.userID], avatar: realtime.avatars[post.userID],
-                reactions: realtime.synchronization.reactions.filter { $0.postID == post.id }
+                reactions: realtime.synchronization.reactions.filter { $0.postID == post.id },
+                emoji: realtime.messageEmoji
               )
               .id(post.id)
               .contextMenu {

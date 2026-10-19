@@ -12,43 +12,13 @@ public enum MessagePresentation {
   }
 
   public static func allowsLink(_ url: URL) -> Bool {
-    ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? "")
-  }
-}
-
-/// Small shared Markdown block model. Raw HTML and remote images are never loaded.
-public struct MessageBlock: Equatable, Sendable {
-  public let text: String
-  public let isCode: Bool
-
-  public static func parse(_ message: String) -> [Self] {
-    var blocks: [Self] = []
-    var lines: [String] = []
-    var fence: String?
-    func flush(code: Bool) {
-      if !lines.isEmpty { blocks.append(Self(text: lines.joined(separator: "\n"), isCode: code)) }
-      lines = []
+    guard !url.absoluteString.unicodeScalars.contains(where: { $0.value < 32 }),
+      url.user == nil, url.password == nil
+    else { return false }
+    switch url.scheme?.lowercased() {
+    case "https", "http": return !(url.host ?? "").isEmpty
+    case "mailto": return !url.path.isEmpty
+    default: return false
     }
-    for line in message.components(separatedBy: "\n") {
-      let trimmed = line.trimmingCharacters(in: .whitespaces)
-      if let active = fence {
-        if trimmed.hasPrefix(active),
-          trimmed.dropFirst(active.count).allSatisfy({ $0 == active.first })
-        {
-          flush(code: true)
-          fence = nil
-        } else {
-          lines.append(line)
-        }
-      } else if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
-        flush(code: false)
-        let character = trimmed.first!
-        fence = String(trimmed.prefix(while: { $0 == character }))
-      } else {
-        lines.append(line)
-      }
-    }
-    flush(code: fence != nil)
-    return blocks
   }
 }

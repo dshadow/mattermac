@@ -7,7 +7,7 @@ The goal is a lightweight app for everyday messaging that feels at home on your 
 sessions and sign-out are available. Native team and channel sidebars show public,
 private, direct and group conversations with unread and mention indicators. The
 timeline opens recent messages and loads older history as you scroll,
-with author names, avatars, timestamps, grouped messages, essential Markdown,
+with author names, avatars, timestamps, grouped messages, native Markdown,
 live edits, deletions, reactions and reconnect recovery. Recent
 messages are cached across restarts, with configurable retention in Settings.
 Native message composition, durable drafts, send recovery, editing and deletion
@@ -70,8 +70,11 @@ macOS permissions and your FileVault settings; it is not independently encrypted
 Sign-out removes account cache and unsent work after confirmation.
 Scroll upward or choose Load older messages to read history. The timeline keeps
 a bounded window; choose Latest messages to return to the live end. New messages
-wait behind that button while you read older posts. Links, inline and fenced code,
-and mentions render natively; remote Markdown images are not fetched.
+wait behind that button while you read older posts. Messages support bold, italic,
+strikethrough, headings, quotes, lists, tables, links, inline and fenced code,
+mentions and channel references. Common code languages receive syntax highlighting.
+Standard emoji and server custom emoji render inline; unavailable custom emoji
+keep their text aliases. Remote Markdown images are not fetched.
 Write multiline messages below the timeline. Return sends; Shift+Return adds a
 new line. Disable Return-to-send in Settings if preferred; Command+Return always
 sends. Drafts follow each conversation and survive restart. Failed sends stay
@@ -136,7 +139,10 @@ formatter, describe your changes, and include screenshots for UI changes.
 - [Threads](docs/threads.md): thread history, replies, local activity indicators and recovery.
 - [Direct messages](docs/direct-messages.md): finding people, groups, presence and unread counts.
 - [Read state](docs/read-state.md): read acknowledgements, unread counts and muted channels.
+- [Message formatting](docs/message-formatting.md): Markdown, code highlighting and emoji support.
 
 ## License
 
 Mattermac is licensed under the [MIT License](LICENSE).
+Bundled emoji aliases derive from GitHub gemoji v4.1.0 under its
+[MIT License](Packages/MattermacCore/Sources/MattermacCore/Resources/gemoji-LICENSE.txt).

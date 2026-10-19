@@ -91,6 +91,32 @@ public struct MattermostAPIClient: Sendable {
     return response.data
   }
 
+  public func emojis(names: [String], token: SessionToken) async throws -> [MattermostEmoji] {
+    guard !names.isEmpty, names.count <= 64,
+      names.allSatisfy({
+        $0.range(
+          of: #"^[a-zA-Z0-9_+\-]{1,64}$"#,
+          options: .regularExpression) != nil
+      })
+    else { throw APIError.invalidConfiguration }
+    let values: [MattermostEmoji]? = try decode(
+      await send(.emojisByNames, path: ["emoji", "names"], token: token, body: encode(names)))
+    guard (values?.count ?? 0) <= names.count else { throw APIError.decodingFailed }
+    return values ?? []
+  }
+
+  public func emojiImage(id: String, token: SessionToken) async throws -> Data {
+    guard id.range(of: #"^[a-z0-9]{26}$"#, options: .regularExpression) != nil else {
+      throw APIError.invalidConfiguration
+    }
+    let response = try await send(.emojiImage, path: ["emoji", id, "image"], token: token)
+    guard response.data.count <= 1_048_576,
+      ["image/png", "image/gif", "image/jpeg", "image/webp"].contains(
+        response.response.mimeType?.lowercased() ?? "")
+    else { throw APIError.decodingFailed }
+    return response.data
+  }
+
   /// Mattermost 11.7 uses camelCase thread cursors. Never omit perPage: default is unbounded.
   public func threadPosts(rootID: String, before: PostCursor? = nil, token: SessionToken)
     async throws -> ChannelPosts
@@ -251,13 +277,17 @@ public struct MattermostAPIClient: Sendable {
       url: try server.url(path: path, query: query),
       cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: requestTimeout)
     request.httpMethod =
-      isRead && ![.usersByIDs, .searchUsers, .userStatuses].contains(operation)
+      isRead && ![.usersByIDs, .searchUsers, .userStatuses, .emojisByNames].contains(operation)
       ? "GET" : "POST"
     if operation == .editPost { request.httpMethod = "PUT" }
     if operation == .deletePost { request.httpMethod = "DELETE" }
     request.httpShouldHandleCookies = false
     request.setValue(
-      operation == .avatar ? "image/png" : "application/json", forHTTPHeaderField: "Accept")
+      operation == .avatar
+        ? "image/png"
+        : operation == .emojiImage
+          ? "image/png,image/gif,image/jpeg,image/webp" : "application/json",
+      forHTTPHeaderField: "Accept")
     if let token { request.setValue("Bearer " + token.value, forHTTPHeaderField: "Authorization") }
     if let body {
       request.httpBody = body

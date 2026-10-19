@@ -6,7 +6,7 @@ let package = Package(
   platforms: [.macOS("27.0")],
   products: [.library(name: "MattermacCore", targets: ["MattermacCore"])],
   targets: [
-    .target(name: "MattermacCore"),
+    .target(name: "MattermacCore", resources: [.process("Resources")]),
     .testTarget(name: "MattermacCoreTests", dependencies: ["MattermacCore"]),
   ],
   swiftLanguageModes: [.v6]

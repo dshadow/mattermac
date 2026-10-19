@@ -24,6 +24,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   public let composition: MessageComposition
   public let thread: ThreadSession
   public let directMessages = DirectMessageSession()
+  public let messageEmoji = MessageEmojiStore()
   public private(set) var cacheMessage: String?
   public let storage: AccountPersistence?
   public private(set) var navigation = NavigationSnapshot()
@@ -97,6 +98,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       credential.serverAddress, allowInsecureLocalhost: allowInsecureLocalhost),
       let client = try? makeClient(server)
     {
+      if let token = try? credential.token { messageEmoji.start(client: client, token: token) }
       directMessages.start(
         client: client, credential: credential,
         publish: { [weak self] channel in
@@ -152,6 +154,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   }
 
   public func stop() {
+    messageEmoji.stop()
     directMessages.stop()
     composition.stop()
     thread.stop()

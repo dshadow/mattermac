@@ -4,6 +4,7 @@ public enum APIOperation: String, Sendable {
   case login, logout, currentUser, teams, channels, channelPosts, createPost, postReactions
   case channelMemberships, usersByIDs, avatar, viewChannel
   case editPost, deletePost, clientConfiguration, threadPosts
+  case emojisByNames, emojiImage
   case allChannels, channelMember, searchUsers, createDirectChannel, createGroupChannel,
     userStatuses
 }

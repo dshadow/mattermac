@@ -74,6 +74,26 @@ private func client(
     requestTimeout: 12, retryPolicy: policy, sleep: sleep, log: log)
 }
 
+@Test func channelViewUsesAuthenticatedPostWithoutMarkingPreviousChannelOrRetrying() async throws {
+  let transport = ScriptedTransport([.response(200, #"{"status":"OK"}"#), .failure(.timedOut)])
+  let api = try client(transport)
+  let token = try SessionToken("syntheticToken")
+  try await api.viewChannel(channelID: "channel1", token: token)
+  await #expect(throws: APIError.timedOut) {
+    try await api.viewChannel(channelID: "channel2", token: token)
+  }
+  let requests = await transport.requests
+  #expect(requests.count == 2)
+  let request = try #require(requests.first)
+  #expect(request.url?.path == "/mattermost/api/v4/channels/members/me/view")
+  #expect(request.httpMethod == "POST")
+  #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer syntheticToken")
+  let body = try JSONSerialization.jsonObject(with: #require(request.httpBody)) as? [String: Any]
+  #expect(body?["channel_id"] as? String == "channel1")
+  #expect(body?["prev_channel_id"] as? String == "")
+  #expect(body?["collapsed_threads_supported"] as? Bool == false)
+}
+
 @Test func loginEncodesMFAAndReadsCaseInsensitiveHeader() async throws {
   let transport = ScriptedTransport([.response(200, userJSON, ["tOkEn": "syntheticToken"])])
   let session = try await client(transport).login(

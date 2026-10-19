@@ -107,6 +107,46 @@ private enum LocalServerTestError: Error {
     #expect(
       try await api.channelPosts(channelID: direct.id, token: owner.token).posts[reply.id] != nil)
     try await wait { (first.navigation.badges[direct.id]?.messages ?? 0) > 0 }
+    // Phase 11: fetching/displaying snapshots alone did not acknowledge the DM.
+    let visible = try #require(first.readReceipt)
+    await first.acknowledgeRead(visible)
+    try await wait { first.navigation.badges[direct.id]?.messages == 0 }
+    #expect(try await api.channelMember(channelID: direct.id, token: owner.token).mentionCount == 0)
+    let mention = try await api.createPost(
+      CreatePost(channelID: direct.id, message: "Synthetic Phase 11 @\(owner.user.username)"),
+      token: peerSession.token)
+    createdPosts.append((mention.id, peerSession.token))
+    try await wait { (first.navigation.badges[direct.id]?.mentions ?? 0) > 0 }
+    // A separate REST caller models reading in the web/official client; its event reconciles us.
+    try await api.viewChannel(channelID: direct.id, token: owner.token)
+    try await wait {
+      first.navigation.badges[direct.id]?.messages == 0
+        && first.navigation.badges[direct.id]?.mentions == 0
+    }
+    var mute = URLRequest(
+      url: try server.url(path: ["channels", direct.id, "members", "me"])
+        .appendingPathComponent("notify_props"))
+    mute.httpMethod = "PUT"
+    mute.httpShouldHandleCookies = false
+    mute.setValue("Bearer " + owner.token.value, forHTTPHeaderField: "Authorization")
+    mute.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    mute.httpBody = Data(#"{"mark_unread":"mention"}"#.utf8)
+    let muted = try await URLSessionHTTPTransport().send(mute)
+    #expect(muted.response.statusCode == 200)
+    try await wait { first.navigation.badges[direct.id]?.muted == true }
+    first.suspend()
+    let mutedPost = try await api.createPost(
+      CreatePost(channelID: direct.id, message: "Synthetic Phase 11 muted activity"),
+      token: peerSession.token)
+    createdPosts.append((mutedPost.id, peerSession.token))
+    first.resume()
+    try await wait {
+      first.state == .connected && (first.navigation.badges[direct.id]?.messages ?? 0) > 0
+    }
+    // Mattermost may count every DM as a mention; muting must retain those server mentions.
+    let recoveredBadge = try #require(first.navigation.badges[direct.id])
+    #expect(recoveredBadge.unread == (recoveredBadge.mentions > 0))
+    #expect(first.navigation.badges[direct.id]?.muted == true)
     #expect(try await api.userStatuses(ids: [peer.id], token: owner.token).count == 1)
     let group = try await api.openConversation(
       userIDs: [owner.user.id] + peers.map(\.id), token: owner.token)

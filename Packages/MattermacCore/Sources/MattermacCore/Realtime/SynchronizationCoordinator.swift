@@ -93,7 +93,8 @@ public struct MattermostReaction: Codable, Sendable, Hashable {
   }
 
   func setChannels(_ incoming: [MattermostChannel]) {
-    channels = incoming.sorted { ($0.displayName, $0.id) < ($1.displayName, $1.id) }
+    let sorted = incoming.sorted { ($0.displayName, $0.id) < ($1.displayName, $1.id) }
+    if channels != sorted { channels = sorted }
     if !channels.contains(where: { $0.id == selectedChannelID }) {
       selectChannel(channels.first(where: { $0.type == "O" })?.id ?? channels.first?.id)
     }
@@ -233,6 +234,7 @@ public struct MattermostReaction: Codable, Sendable, Hashable {
       publish()
     case "status_change":
       if let id = event.data?.userID, let status = event.data?.status {
+        guard statuses[id] != status else { return false }
         if statuses.count >= 256 { statuses.removeAll() }
         statuses[id] = status
       }

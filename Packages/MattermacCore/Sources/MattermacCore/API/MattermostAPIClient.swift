@@ -181,6 +181,15 @@ public struct MattermostAPIClient: Sendable {
         .channelMember, path: ["channels", channelID, "members", "me"], token: token))
   }
 
+  /// Acknowledge only the visible channel, never the previous channel on navigation.
+  /// The timeline includes replies, so use the server's non-collapsed read semantics.
+  public func viewChannel(channelID: String, token: SessionToken) async throws {
+    guard !channelID.isEmpty else { throw APIError.invalidConfiguration }
+    _ = try await send(
+      .viewChannel, path: ["channels", "members", "me", "view"], token: token,
+      body: encode(ChannelView(channelID: channelID)))
+  }
+
   public func searchUsers(term: String, token: SessionToken) async throws -> [MattermostUser] {
     let term = term.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !term.isEmpty, term.count <= 128 else { throw APIError.invalidConfiguration }
@@ -235,6 +244,7 @@ public struct MattermostAPIClient: Sendable {
     let isRead = ![
       APIOperation.login, .logout, .createPost, .editPost, .deletePost,
       .createDirectChannel, .createGroupChannel,
+      .viewChannel,
     ].contains(
       operation)
     var request = URLRequest(
@@ -319,5 +329,17 @@ public struct MattermostAPIClient: Sendable {
         .contains(code)
     default: return false
     }
+  }
+}
+
+private struct ChannelView: Encodable {
+  let channelID: String
+  let prevChannelID = ""
+  let collapsedThreadsSupported = false
+
+  enum CodingKeys: String, CodingKey {
+    case channelID = "channel_id"
+    case prevChannelID = "prev_channel_id"
+    case collapsedThreadsSupported = "collapsed_threads_supported"
   }
 }

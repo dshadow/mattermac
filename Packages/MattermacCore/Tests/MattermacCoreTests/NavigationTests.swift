@@ -30,6 +30,36 @@ private func navigationChannel(type: String = "O", count: Int? = nil) -> Matterm
   }
 }
 
+@Test func mutedAndNotificationPreferencesKeepActivitySeparateFromMentions() throws {
+  for type in ["O", "D", "G"] {
+    let member = try JSONDecoder().decode(
+      NavigationMembership.self,
+      from: Data(
+        #"{"channel_id":"channel","msg_count":8,"mention_count":0,"notify_props":{"mark_unread":"mention","desktop":"none","push":"none"}}"#
+          .utf8))
+    let badge = NavigationSnapshot.badge(
+      channel: navigationChannel(type: type, count: 10), member: member)
+    #expect(badge.muted)
+    #expect(!badge.unread)
+    #expect(badge.messages == 2)
+    #expect(badge.mentions == 0)
+  }
+  let mentioned = try JSONDecoder().decode(
+    NavigationMembership.self,
+    from: Data(
+      #"{"channel_id":"channel","msg_count":8,"mention_count":2,"notify_props":{"mark_unread":"mention"}}"#
+        .utf8))
+  #expect(NavigationSnapshot.badge(channel: navigationChannel(count: 10), member: mentioned).unread)
+  let notificationsOff = try JSONDecoder().decode(
+    NavigationMembership.self,
+    from: Data(
+      #"{"channel_id":"channel","msg_count":8,"mention_count":0,"notify_props":{"desktop":"none","push":"none","mark_unread":"all"}}"#
+        .utf8))
+  #expect(
+    NavigationSnapshot.badge(channel: navigationChannel(count: 10), member: notificationsOff).unread
+  )
+}
+
 @Test func directMessageNamesUsePeerProfilesAndSafeFallbacks() throws {
   var snapshot = NavigationSnapshot()
   let direct = navigationChannel(type: "D")

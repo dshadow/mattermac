@@ -26,7 +26,7 @@ struct WorkspaceView: View {
     VStack(spacing: 0) {
       workspace
       Divider()
-      connectionStatus
+      WorkspaceConnectionStatusView(realtime: realtime)
     }
   }
 
@@ -92,6 +92,7 @@ struct WorkspaceView: View {
                   badge: realtime.navigation.badges[channel.id],
                   presence: presence(for: channel)
                 )
+                .equatable()
                 .tag(channel.id)
               }
             }
@@ -162,20 +163,6 @@ struct WorkspaceView: View {
     .onChange(of: realtime.navigation.teams) { _, _ in alignTeam() }
   }
 
-  private var connectionStatus: some View {
-    HStack {
-      if realtime.isLoadingNavigation { ProgressView().controlSize(.mini) }
-      Text(realtime.state.rawValue)
-      Spacer()
-      if let message = realtime.navigationMessage ?? realtime.cacheMessage
-        ?? realtime.storage?.notice
-      {
-        Text(message).lineLimit(2)
-      }
-    }
-    .font(.caption).foregroundStyle(.secondary).padding(8)
-  }
-
   private func alignTeam() {
     let teams = realtime.navigation.teams
     if let channel = realtime.synchronization.channels.first(where: {
@@ -214,11 +201,16 @@ struct WorkspaceView: View {
 
 private enum WorkspaceFocus: Hashable { case teams, channels }
 
-private struct ChannelSidebarRow: View {
+private struct ChannelSidebarRow: View, Equatable {
   let channel: MattermostChannel
   let title: String
   let badge: NavigationBadge?
   let presence: String?
+
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.channel.id == rhs.channel.id && lhs.channel.type == rhs.channel.type
+      && lhs.title == rhs.title && lhs.badge == rhs.badge && lhs.presence == rhs.presence
+  }
 
   private var symbol: String {
     switch channel.type {
@@ -231,8 +223,9 @@ private struct ChannelSidebarRow: View {
 
   var body: some View {
     HStack {
-      Label(title, systemImage: symbol).lineLimit(1)
+      Label(title, systemImage: badge?.muted == true ? "bell.slash" : symbol).lineLimit(1)
         .fontWeight(badge?.unread == true ? .semibold : .regular)
+        .help(badge?.muted == true ? "Muted: mentions only" : title)
       Spacer(minLength: 4)
       if let presence {
         Image(systemName: presence == "online" ? "circle.fill" : "circle")
@@ -241,10 +234,9 @@ private struct ChannelSidebarRow: View {
           .help(presence).accessibilityLabel("Presence: \(presence)")
       }
       if let badge,
-        max(badge.mentions, channel.type == "D" || channel.type == "G" ? badge.messages : 0) > 0
+        max(badge.mentions, conversationCount(badge)) > 0
       {
-        let count = channel.type == "D" || channel.type == "G" ? badge.messages : badge.mentions
-        Text(max(count, badge.mentions).formatted()).font(.caption.bold())
+        Text(max(conversationCount(badge), badge.mentions).formatted()).font(.caption.bold())
           .padding(.horizontal, 6).padding(.vertical, 2)
           .background(.tint, in: Capsule()).foregroundStyle(.white)
           .accessibilityLabel("\(badge.messages) unread messages, \(badge.mentions) mentions")
@@ -253,5 +245,9 @@ private struct ChannelSidebarRow: View {
           .accessibilityLabel("Unread")
       }
     }
+  }
+
+  private func conversationCount(_ badge: NavigationBadge) -> Int {
+    !badge.muted && (channel.type == "D" || channel.type == "G") ? badge.messages : 0
   }
 }

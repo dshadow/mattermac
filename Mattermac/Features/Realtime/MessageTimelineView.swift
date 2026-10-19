@@ -3,6 +3,8 @@ import SwiftUI
 
 struct MessageTimelineView: View {
   let realtime: RealtimeSession
+  @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.controlActiveState) private var controlActiveState
   @State private var anchor: String?
   @State private var nearBottom = true
   @State private var unseen = 0
@@ -12,6 +14,13 @@ struct MessageTimelineView: View {
   @State private var deleting: MattermostPost?
 
   private var posts: [MattermostPost] { realtime.synchronization.posts }
+
+  private var visibleRead: ReadReceipt? {
+    guard scenePhase == .active, controlActiveState == .key,
+      initialized || posts.isEmpty, nearBottom, !scrolling
+    else { return nil }
+    return realtime.readReceipt
+  }
 
   var body: some View {
     VStack(spacing: 8) {
@@ -148,6 +157,9 @@ struct MessageTimelineView: View {
       }
     }
     .accessibilityLabel("Channel message history")
+    .task(id: visibleRead) {
+      if let receipt = visibleRead { await realtime.acknowledgeRead(receipt) }
+    }
     .sheet(
       item: Binding(
         get: { realtime.composition.editing },

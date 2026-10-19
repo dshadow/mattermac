@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import Synchronization
 import Testing
 
@@ -115,6 +116,10 @@ private actor RealtimeHTTP: HTTPTransport {
   var unauthorized = false
   var forbidden = false
   var mentions = 2
+  var membershipRequests = 0
+  var viewedChannels: [String] = []
+  var viewFailure: APIError?
+  func failViews(_ error: APIError?) { viewFailure = error }
   var older: [String] = []
   var historyRequests = 0
   var historyFailure = false
@@ -134,7 +139,13 @@ private actor RealtimeHTTP: HTTPTransport {
   func send(_ request: URLRequest) async throws -> HTTPResponse {
     let path = request.url!.path
     let json: String
-    if path.hasSuffix("/users/me") {
+    if path.hasSuffix("/members/me/view") {
+      let body = try JSONSerialization.jsonObject(with: request.httpBody!) as? [String: Any]
+      if let channelID = body?["channel_id"] as? String { viewedChannels.append(channelID) }
+      if let viewFailure { throw viewFailure }
+      mentions = 0
+      json = #"{"status":"OK"}"#
+    } else if path.hasSuffix("/users/me") {
       json = #"{"id":"user1","username":"tester"}"#
     } else if path.hasSuffix("/users/logout") {
       json = "{}"
@@ -154,6 +165,7 @@ private actor RealtimeHTTP: HTTPTransport {
       if presenceDenied { throw APIError.forbidden }
       json = #"[{"user_id":"other","status":"away"}]"#
     } else if path.hasSuffix("/channels/members") {
+      membershipRequests += 1
       json = "[{\"channel_id\":\"channel1\",\"msg_count\":0,\"mention_count\":\(mentions)}]"
     } else if path.hasSuffix("/reactions") {
       reactionRequests += 1
@@ -410,8 +422,160 @@ private func realtimeCredential() throws -> SessionCredential {
   #expect(session.navigation.badges.isEmpty)
 }
 
+@Test @MainActor func identicalSidebarRefreshDoesNotInvalidateObserversButChangedBadgesDo()
+  async throws
+{
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let http = RealtimeHTTP()
+  let session = realtime(sockets: TestSocketTransport([socket]), http: http)
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.navigation.badges["channel1"]?.mentions == 2 }
+  let invalidated = Mutex(false)
+  withObservationTracking {
+    _ = session.navigation
+    _ = session.synchronization.channels
+  } onChange: {
+    invalidated.withLock { $0 = true }
+  }
+  socket.push(try eventBytes("channel_viewed", seq: 1))
+  var refreshed = false
+  for _ in 0..<200 {
+    let count = await http.membershipRequests
+    if count >= 2, !session.isLoadingNavigation {
+      refreshed = true
+      break
+    }
+    try await Task.sleep(for: .milliseconds(10))
+  }
+  #expect(refreshed)
+  #expect(!invalidated.withLock { $0 })
+  await http.setMentions(3)
+  socket.push(try eventBytes("post_unread", seq: 2))
+  try await eventually { session.navigation.badges["channel1"]?.mentions == 3 }
+  #expect(invalidated.withLock { $0 })
+}
+
+@Test @MainActor func repeatedPresenceEventsDoNotInvalidateSidebarObservers() throws {
+  let coordinator = SynchronizationCoordinator()
+  let bytes = try eventBytes("status_change", data: ["user_id": "peer", "status": "online"])
+  let event = try WebSocketEvent.decode(bytes)
+  try coordinator.apply(event, origin: .live, userID: "user1")
+  let invalidated = Mutex(false)
+  withObservationTracking {
+    _ = coordinator.statuses
+  } onChange: {
+    invalidated.withLock { $0 = true }
+  }
+  try coordinator.apply(event, origin: .live, userID: "user1")
+  #expect(!invalidated.withLock { $0 })
+  try coordinator.apply(
+    WebSocketEvent.decode(
+      eventBytes("status_change", data: ["user_id": "peer", "status": "away"])),
+    origin: .live, userID: "user1")
+  #expect(invalidated.withLock { $0 })
+}
+
 private struct OfflineCacheHTTP: HTTPTransport {
   func send(_ request: URLRequest) async throws -> HTTPResponse { throw APIError.offline }
+}
+
+@Test @MainActor func fetchingHistoryNeverMarksReadAndVisibleAcknowledgementsAreCoalesced()
+  async throws
+{
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let http = RealtimeHTTP()
+  let session = realtime(sockets: TestSocketTransport([socket]), http: http)
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.navigation.badges["channel1"]?.mentions == 2 }
+  #expect(await http.viewedChannels.isEmpty)
+  let receipt = try #require(session.readReceipt)
+  async let first: Void = session.acknowledgeRead(receipt)
+  async let second: Void = session.acknowledgeRead(receipt)
+  _ = await (first, second)
+  #expect(await http.viewedChannels == ["channel1"])
+  await session.acknowledgeRead(receipt)
+  #expect(await http.viewedChannels.count == 1)
+  try await eventually { session.navigation.badges["channel1"]?.mentions == 0 }
+  session.loadOlderMessages()
+  try await eventually { !session.isLoadingHistory }
+  #expect(session.readReceipt == nil)
+  #expect(await http.viewedChannels.count == 1)
+}
+
+@Test @MainActor func readAcknowledgementsFenceSwitchesArrivalsAndVisibilityCancellation()
+  async throws
+{
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let http = RealtimeHTTP()
+  let session = realtime(sockets: TestSocketTransport([socket]), http: http)
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.state == .connected }
+  let receipt = try #require(session.readReceipt)
+  let hidden = Task { await session.acknowledgeRead(receipt) }
+  hidden.cancel()
+  await hidden.value
+  #expect(await http.viewedChannels.isEmpty)
+  let arriving = Task { await session.acknowledgeRead(receipt) }
+  try await Task.sleep(for: .milliseconds(20))
+  socket.push(try eventBytes("posted", seq: 1, data: ["post": postJSON("incoming")]))
+  try await eventually { session.synchronization.arrivalRevision > 0 }
+  await arriving.value
+  #expect(await http.viewedChannels.isEmpty)
+  let latest = try #require(session.readReceipt)
+  let switching = Task { await session.acknowledgeRead(latest) }
+  try await Task.sleep(for: .milliseconds(20))
+  session.synchronization.selectChannel("other-channel")
+  await switching.value
+  #expect(await http.viewedChannels.isEmpty)
+  session.stop()
+  await session.acknowledgeRead(latest)
+  #expect(await http.viewedChannels.isEmpty)
+}
+
+@Test @MainActor func failedReadPreservesCountsAndSessionExpiryClearsState() async throws {
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let http = RealtimeHTTP()
+  let session = realtime(sockets: TestSocketTransport([socket]), http: http)
+  defer { session.stop() }
+  var expired = false
+  session.start(credential: try realtimeCredential(), unauthorized: { expired = true })
+  try await eventually { session.navigation.badges["channel1"]?.mentions == 2 }
+  let receipt = try #require(session.readReceipt)
+  await http.failViews(.offline)
+  await session.acknowledgeRead(receipt)
+  #expect(session.readStateMessage != nil)
+  #expect(session.navigation.badges["channel1"]?.mentions == 2)
+  await http.failViews(.unauthorized)
+  await session.acknowledgeRead(receipt)
+  #expect(expired)
+  #expect(session.readReceipt == nil)
+  #expect(session.navigation.badges.isEmpty)
+}
+
+@Test @MainActor func unreadCountersReconcileAfterReconnectAndPreferenceEvents() async throws {
+  let first = TestSocket()
+  let next = TestSocket()
+  first.push(try eventBytes("hello"))
+  next.push(try eventBytes("hello"))
+  let http = RealtimeHTTP()
+  let session = realtime(sockets: TestSocketTransport([first, next]), http: http)
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.navigation.badges["channel1"]?.mentions == 2 }
+  await http.setMentions(5)
+  first.cancel()
+  try await eventually { session.navigation.badges["channel1"]?.mentions == 5 }
+  await http.setMentions(1)
+  next.push(try eventBytes("preferences_changed", seq: 1))
+  try await eventually { session.navigation.badges["channel1"]?.mentions == 1 }
+  #expect(await http.viewedChannels.isEmpty)
 }
 
 @Test @MainActor func permissionInvalidationPurgesPersistedContentBeforeFailedRecovery()

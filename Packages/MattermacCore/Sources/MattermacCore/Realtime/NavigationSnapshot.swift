@@ -4,19 +4,22 @@ public struct NavigationMembership: Decodable, Sendable {
   public let channelID: String
   public let msgCount: Int
   public let mentionCount: Int
+  public var notifyProps: [String: String]? = nil
 
   enum CodingKeys: String, CodingKey {
     case channelID = "channel_id"
     case msgCount = "msg_count"
     case mentionCount = "mention_count"
+    case notifyProps = "notify_props"
   }
 }
 
-/// Server read state only: navigating does not acknowledge a read or fabricate local counts.
+/// Server read state only; fetching or selecting a channel never clears these values.
 public struct NavigationBadge: Sendable, Equatable {
   public let unread: Bool
   public let mentions: Int
   public var messages: Int = 0
+  public var muted: Bool = false
 }
 
 public enum ChannelGroup: String, CaseIterable, Sendable {
@@ -37,7 +40,7 @@ public enum ChannelGroup: String, CaseIterable, Sendable {
   }
 }
 
-public struct NavigationSnapshot: Sendable {
+public struct NavigationSnapshot: Sendable, Equatable {
   public var teams: [MattermostTeam] = []
   public var users: [String: MattermostUser] = [:]
   public var badges: [String: NavigationBadge] = [:]
@@ -59,11 +62,13 @@ public struct NavigationSnapshot: Sendable {
   public static func badge(channel: MattermostChannel, member: NavigationMembership)
     -> NavigationBadge
   {
-    NavigationBadge(
-      unread: (channel.totalMsgCount.map { $0 > member.msgCount } ?? false)
+    let muted = member.notifyProps?["mark_unread"] == "mention"
+    return NavigationBadge(
+      unread: (!muted && (channel.totalMsgCount.map { $0 > member.msgCount } ?? false))
         || member.mentionCount > 0,
       mentions: max(0, member.mentionCount),
-      messages: max(0, (channel.totalMsgCount ?? member.msgCount) - member.msgCount))
+      messages: max(0, (channel.totalMsgCount ?? member.msgCount) - member.msgCount),
+      muted: muted)
   }
 
   public static func recentConversations(_ channels: [MattermostChannel]) -> [MattermostChannel] {

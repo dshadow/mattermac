@@ -28,6 +28,9 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   public let storage: AccountPersistence?
   public private(set) var navigation = NavigationSnapshot()
   public private(set) var navigationMessage: String?
+  public private(set) var readStateMessage: String?
+  private var acknowledgedRead: ReadReceipt?
+  private var pendingReads: Set<ReadReceipt> = []
   public private(set) var isLoadingNavigation = false
   public private(set) var isLoadingHistory = false
   public private(set) var hasOlderMessages = true
@@ -160,6 +163,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     cacheMessage = nil
     navigation = NavigationSnapshot()
     navigationMessage = nil
+    readStateMessage = nil
     authors = [:]
     avatars = [:]
     authorRequests = []
@@ -175,6 +179,49 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   }
 
   public func retry() { restart() }
+
+  /// Views must additionally require a key, active window at the bottom of the timeline.
+  public var readReceipt: ReadReceipt? {
+    guard state == .connected, !isLoadingHistory,
+      !synchronization.isBrowsingHistory, !synchronization.hasDeferredMessages,
+      let channelID = synchronization.selectedChannelID,
+      let checkpoint = synchronization.checkpoint
+    else { return nil }
+    return ReadReceipt(
+      runID: runID, channelID: channelID, checkpoint: checkpoint,
+      arrivalRevision: synchronization.arrivalRevision)
+  }
+
+  /// The caller cancels when visibility/focus/scroll position changes. Never called by imports.
+  public func acknowledgeRead(_ receipt: ReadReceipt) async {
+    guard receipt == readReceipt, acknowledgedRead != receipt,
+      !pendingReads.contains(receipt), let credential
+    else { return }
+    pendingReads.insert(receipt)
+    defer { pendingReads.remove(receipt) }
+    do {
+      try await Task.sleep(for: .milliseconds(500))
+      guard receipt == readReceipt else { return }
+      let server = try MattermostServer(
+        credential.serverAddress, allowInsecureLocalhost: allowInsecureLocalhost)
+      let client = try makeClient(server)
+      try await client.viewChannel(channelID: receipt.channelID, token: credential.token)
+      guard isCurrent(receipt.runID) else { return }
+      acknowledgedRead = receipt
+      readStateMessage = nil
+      // Do not zero local counts: a newer post may already exist on the server.
+      scheduleNavigationRefresh(current: receipt.runID)
+    } catch {
+      guard isCurrent(receipt.runID), !(error is CancellationError) else { return }
+      if error as? APIError == .unauthorized {
+        let callback = unauthorized
+        stop()
+        callback?()
+      } else {
+        readStateMessage = "Could not mark this channel as read. Reconnect to retry."
+      }
+    }
+  }
 
   public func showRecentMessages() {
     synchronization.resetWindow()
@@ -304,6 +351,8 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   private func cancelRun() {
     thread.cancelLoad()
     runID = UUID()
+    acknowledgedRead = nil
+    readStateMessage = nil
     worker?.cancel()
     worker = nil
     navigationWorker?.cancel()
@@ -518,6 +567,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       if [
         "posted", "post_deleted", "channel_viewed", "multiple_channels_viewed", "post_unread",
         "thread_read_changed",
+        "preferences_changed", "preference_changed", "channel_member_updated",
       ].contains(event.event ?? "") {
         scheduleNavigationRefresh(current: current)
       }
@@ -677,7 +727,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
           guard isCurrent(current) else { return }
           let selected = synchronization.selectedChannelID
           synchronization.setChannels(joined)
-          navigation = snapshot
+          if navigation != snapshot { navigation = snapshot }
           navigationMessage = nil
           if selected != synchronization.selectedChannelID {
             restart()
@@ -694,6 +744,8 @@ private enum MembershipInvalidation: Error { case refreshRequired }
           navigationMessage =
             "Could not refresh unread counts or conversation names. Retry to reconnect."
         }
+        // Publish each completed snapshot, then repeat if events arrived during the request.
+        // Dropping every dirty pass would freeze badges in continuously busy channels.
         if revision == navigationRevision { return }
       }
     }

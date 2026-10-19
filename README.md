@@ -58,8 +58,10 @@ Your selected conversation is restored after restart. Use the Conversation menu 
 Option-Command-1 focuses teams, Option-Command-2 focuses channels, and
 Option-Command-Up/Down switches conversations. Arrow keys navigate each sidebar.
 Sidebars resize and collapse using standard macOS controls; appearance follows macOS.
-Unread and mention indicators reflect server state. Opening a conversation does not
-yet mark it read; read acknowledgements are planned with messaging synchronization.
+Unread and mention indicators reflect server state, including reads from other clients.
+Channels are marked read when the active window shows the latest messages; loading
+history or leaving the window in the background does not mark them read. Muted
+channels show a bell-slash icon and retain server mention badges.
 Use Reconnect to retry failed loading. Connection status shows when recent messages
 have recovered after a network interruption or wake. Previously opened messages
 load from local cache after session verification, followed by server updates.
@@ -133,6 +135,7 @@ formatter, describe your changes, and include screenshots for UI changes.
 - [Message composition](docs/composition.md): drafts, sending, recovery, editing and deletion.
 - [Threads](docs/threads.md): thread history, replies, local activity indicators and recovery.
 - [Direct messages](docs/direct-messages.md): finding people, groups, presence and unread counts.
+- [Read state](docs/read-state.md): read acknowledgements, unread counts and muted channels.
 
 ## License
 

@@ -40,4 +40,23 @@ import Network
     for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
     observers = []
   }
+
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    guard let realtime else { return .terminateNow }
+    Task { @MainActor in
+      let channelSaved = await realtime.composition.flushDraft()
+      let threadSaved = await realtime.thread.composition.flushDraft()
+      if channelSaved && threadSaved {
+        sender.reply(toApplicationShouldTerminate: true)
+      } else {
+        let alert = NSAlert()
+        alert.messageText = "Draft could not be saved"
+        alert.informativeText = "Keep Mattermac open and retry saving your draft before quitting."
+        alert.addButton(withTitle: "Keep Open")
+        alert.runModal()
+        sender.reply(toApplicationShouldTerminate: false)
+      }
+    }
+    return .terminateLater
+  }
 }

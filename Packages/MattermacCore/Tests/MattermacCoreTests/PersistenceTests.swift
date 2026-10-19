@@ -79,6 +79,33 @@ private func cacheAt(_ url: URL, version: Int = 2) async throws -> CacheReposito
   try await cache.persistence.close(removeFiles: true)
 }
 
+@Test func threadImportsPreserveChannelWindowAndFenceMissedDeletions() async throws {
+  let cache = try await cacheAt(storageDirectory())
+  try await cache.replaceChannels([cachedChannel()])
+  let root = cachedPost("root")
+  let unrelated = cachedPost("unrelated")
+  let reply = cachedPost("reply", root: "root")
+  try await cache.importPosts([root, unrelated, reply], channelID: "channel")
+  let checkpoint = try await cache.checkpoint(channelID: "channel")
+  let ticket = try await cache.beginImport()
+  try await cache.importPosts(
+    [root], channelID: "channel",
+    authoritativeWindow: [reply.id], ticket: ticket, updateChannelWindow: false)
+  #expect(try await cache.checkpoint(channelID: "channel") == checkpoint)
+  #expect(
+    Set(try await cache.recentPosts(channelID: "channel").map(\.id)) == ["root", "unrelated"])
+  // An old page cannot revive the reply omitted by authoritative thread recovery.
+  try await cache.importPosts([reply], channelID: "channel", updateChannelWindow: false)
+  #expect(try await cache.post(id: reply.id) == nil)
+  let race = try await cache.beginImport()
+  try await cache.importPosts([cachedPost("new", root: "root")], channelID: "channel")
+  try await cache.importPosts(
+    [root], channelID: "channel",
+    authoritativeWindow: ["new"], ticket: race, updateChannelWindow: false)
+  #expect(try await cache.post(id: "new") != nil)
+  try await cache.persistence.close(removeFiles: true)
+}
+
 @Test func durableRevisionsAndTombstonesRejectStaleHistoryAfterRestart() async throws {
   let directory = storageDirectory()
   var cache = try await cacheAt(directory)

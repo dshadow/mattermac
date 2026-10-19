@@ -16,6 +16,7 @@ public struct NavigationMembership: Decodable, Sendable {
 public struct NavigationBadge: Sendable, Equatable {
   public let unread: Bool
   public let mentions: Int
+  public var messages: Int = 0
 }
 
 public enum ChannelGroup: String, CaseIterable, Sendable {
@@ -40,6 +41,7 @@ public struct NavigationSnapshot: Sendable {
   public var teams: [MattermostTeam] = []
   public var users: [String: MattermostUser] = [:]
   public var badges: [String: NavigationBadge] = [:]
+  public var statuses: [String: String] = [:]
 
   public init() {}
 
@@ -60,6 +62,16 @@ public struct NavigationSnapshot: Sendable {
     NavigationBadge(
       unread: (channel.totalMsgCount.map { $0 > member.msgCount } ?? false)
         || member.mentionCount > 0,
-      mentions: max(0, member.mentionCount))
+      mentions: max(0, member.mentionCount),
+      messages: max(0, (channel.totalMsgCount ?? member.msgCount) - member.msgCount))
+  }
+
+  public static func recentConversations(_ channels: [MattermostChannel]) -> [MattermostChannel] {
+    channels.sorted {
+      if ($0.lastPostAt ?? 0) != ($1.lastPostAt ?? 0) {
+        return ($0.lastPostAt ?? 0) > ($1.lastPostAt ?? 0)
+      }
+      return $0.id < $1.id
+    }
   }
 }

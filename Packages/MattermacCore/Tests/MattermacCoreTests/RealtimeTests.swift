@@ -103,6 +103,12 @@ private final class TestSocketTransport: WebSocketTransport {
 }
 
 private actor RealtimeHTTP: HTTPTransport {
+  var teamlessDirectMessages = false
+  var presenceDenied = false
+  func useTeamlessDirectMessages(denyPresence: Bool = false) {
+    teamlessDirectMessages = true
+    presenceDenied = denyPresence
+  }
   var posts = [postJSON()]
   var reactions: [String] = []
   var reactionRequests = 0
@@ -133,10 +139,20 @@ private actor RealtimeHTTP: HTTPTransport {
     } else if path.hasSuffix("/users/logout") {
       json = "{}"
     } else if path.hasSuffix("/teams") {
-      json = #"[{"id":"team1","name":"test","display_name":"Test"}]"#
+      json =
+        teamlessDirectMessages
+        ? "[]"
+        : #"[{"id":"team1","name":"test","display_name":"Test"}]"#
     } else if path.hasSuffix("/channels") {
       json =
-        #"[{"id":"channel1","team_id":"team1","name":"test","display_name":"Test","type":"O"}]"#
+        teamlessDirectMessages
+        ? #"[{"id":"channel1","team_id":"","name":"user1__other","display_name":"","type":"D","total_msg_count":10,"last_post_at":100}]"#
+        : #"[{"id":"channel1","team_id":"team1","name":"test","display_name":"Test","type":"O"}]"#
+    } else if path.hasSuffix("/members/me") {
+      json = #"{"channel_id":"channel1","msg_count":8,"mention_count":1}"#
+    } else if path.hasSuffix("/status/ids") {
+      if presenceDenied { throw APIError.forbidden }
+      json = #"[{"user_id":"other","status":"away"}]"#
     } else if path.hasSuffix("/channels/members") {
       json = "[{\"channel_id\":\"channel1\",\"msg_count\":0,\"mention_count\":\(mentions)}]"
     } else if path.hasSuffix("/reactions") {
@@ -170,6 +186,44 @@ private actor RealtimeHTTP: HTTPTransport {
         httpVersion: nil, headerFields: nil
       )!)
   }
+}
+
+@Test @MainActor func teamlessDirectMessagesRecoverHistoryUnreadPresenceAndLivePosts() async throws
+{
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let http = RealtimeHTTP()
+  await http.useTeamlessDirectMessages()
+  let session = realtime(sockets: TestSocketTransport([socket]), http: http)
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.navigation.badges["channel1"] != nil }
+  #expect(session.navigation.teams.isEmpty)
+  #expect(session.synchronization.selectedChannelID == "channel1")
+  #expect(session.synchronization.posts.map(\.id) == ["post1"])
+  #expect(session.navigation.badges["channel1"]?.messages == 2)
+  #expect(session.navigation.statuses["other"] == "away")
+  let direct = try #require(session.synchronization.channels.first)
+  #expect(session.navigation.title(for: direct, currentUserID: "user1") == "@synthetic")
+  socket.push(try eventBytes("posted", seq: 1, data: ["post": postJSON("incoming")]))
+  socket.push(
+    try eventBytes("status_change", seq: 2, data: ["user_id": "other", "status": "online"]))
+  try await eventually { session.synchronization.posts.contains { $0.id == "incoming" } }
+  try await eventually { session.synchronization.statuses["other"] == "online" }
+}
+
+@Test @MainActor func unavailablePresenceDoesNotHideDirectMessages() async throws {
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let http = RealtimeHTTP()
+  await http.useTeamlessDirectMessages(denyPresence: true)
+  let session = realtime(sockets: TestSocketTransport([socket]), http: http)
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.navigation.badges["channel1"] != nil }
+  #expect(session.navigationMessage == nil)
+  #expect(session.navigation.statuses.isEmpty)
+  #expect(session.synchronization.channels.first?.type == "D")
 }
 
 @MainActor private func eventually(_ condition: () -> Bool) async throws {

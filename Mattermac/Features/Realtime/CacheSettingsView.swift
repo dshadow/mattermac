@@ -2,11 +2,15 @@ import MattermacCore
 import SwiftUI
 
 struct CacheSettingsView: View {
+  @AppStorage("sendWithEnter") private var sendWithEnter = true
   let persistence: AccountPersistence
   let activeChannelID: String?
 
   var body: some View {
     Form {
+      Toggle("Return sends messages", isOn: $sendWithEnter)
+      Text("Shift+Return always inserts a new line. Command+Return sends messages.")
+        .font(.caption).foregroundStyle(.secondary)
       Picker(
         "Keep cached messages",
         selection: Binding(

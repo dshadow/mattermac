@@ -9,6 +9,7 @@ struct MessageTimelineView: View {
   @State private var initialized = false
   @State private var scrolling = false
   @State private var readerID = UUID()
+  @State private var deleting: MattermostPost?
 
   private var posts: [MattermostPost] { realtime.synchronization.posts }
 
@@ -48,8 +49,44 @@ struct MessageTimelineView: View {
                 reactions: realtime.synchronization.reactions.filter { $0.postID == post.id }
               )
               .id(post.id)
+              .contextMenu {
+                Button("Copy message") {
+                  NSPasteboard.general.clearContents()
+                  NSPasteboard.general.setString(post.message, forType: .string)
+                }
+                if !post.isSystem {
+                  Button("Open thread") { realtime.thread.open(post) }
+                }
+                if post.userID == realtime.composition.userID, !post.isSystem {
+                  Button("Edit message…") { realtime.composition.beginEditing(post) }
+                    .disabled(realtime.composition.isBusy)
+                  Button("Delete message…", role: .destructive) { deleting = post }
+                    .disabled(realtime.composition.isBusy)
+                }
+              }
               .task(id: "\(post.userID)-\(realtime.state == .connected)") {
                 await realtime.loadAuthor(post.userID)
+              }
+              if !post.isSystem {
+                Button {
+                  realtime.thread.open(post)
+                } label: {
+                  HStack(spacing: 6) {
+                    Image(systemName: "bubble.left.and.bubble.right")
+                    if post.rootID.isEmpty {
+                      let count = replyCount(post)
+                      Text(count > 0 ? "\(count) replies" : "Reply in thread")
+                    } else {
+                      Text("View thread")
+                    }
+                    if realtime.thread.unread.contains(post.threadID) {
+                      Text("New activity").foregroundStyle(.tint)
+                    }
+                  }
+                  .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .padding(.leading, 56).padding(.bottom, 8)
               }
             }
             Color.clear.frame(height: 1).id("timeline-bottom")
@@ -111,6 +148,36 @@ struct MessageTimelineView: View {
       }
     }
     .accessibilityLabel("Channel message history")
+    .sheet(
+      item: Binding(
+        get: { realtime.composition.editing },
+        set: { if $0 == nil { realtime.composition.cancelEditing() } }
+      )
+    ) { post in
+      MessageEditView(composition: realtime.composition, post: post)
+    }
+    .alert(
+      "Delete message?",
+      isPresented: Binding(
+        get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+      )
+    ) {
+      Button("Cancel", role: .cancel) { deleting = nil }
+      Button("Delete", role: .destructive) {
+        guard let post = deleting else { return }
+        deleting = nil
+        Task { await realtime.composition.delete(post) }
+      }
+    } message: {
+      Text("This removes the message from the conversation.")
+    }
     .onDisappear { realtime.synchronization.followLatest(true, reader: readerID) }
+  }
+
+  private func replyCount(_ post: MattermostPost) -> Int {
+    if realtime.thread.rootID == post.id {
+      return max(realtime.thread.root?.replyCount ?? 0, realtime.thread.replies.count)
+    }
+    return max(post.replyCount ?? 0, posts.filter { $0.rootID == post.id }.count)
   }
 }

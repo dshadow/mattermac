@@ -7,12 +7,15 @@ struct WorkspaceView: View {
   let serverAddress: String
   @State private var selectedTeamID: String?
   @State private var columnVisibility: NavigationSplitViewVisibility = .all
+  @State private var showingNewConversation = false
   @FocusState private var focus: WorkspaceFocus?
 
   private var channels: [MattermostChannel] {
-    realtime.synchronization.channels.filter {
+    let visible = realtime.synchronization.channels.filter {
       $0.teamID == selectedTeamID || $0.type == "D" || $0.type == "G"
     }
+    return visible.filter { $0.type != "D" && $0.type != "G" }
+      + NavigationSnapshot.recentConversations(visible.filter { $0.type == "D" || $0.type == "G" })
   }
 
   private var selectedChannel: MattermostChannel? {
@@ -20,6 +23,14 @@ struct WorkspaceView: View {
   }
 
   var body: some View {
+    VStack(spacing: 0) {
+      workspace
+      Divider()
+      connectionStatus
+    }
+  }
+
+  private var workspace: some View {
     NavigationSplitView(columnVisibility: $columnVisibility) {
       VStack(spacing: 0) {
         List(selection: Binding(get: { selectedTeamID }, set: selectTeam)) {
@@ -78,7 +89,8 @@ struct WorkspaceView: View {
                 ChannelSidebarRow(
                   channel: channel,
                   title: realtime.navigation.title(for: channel, currentUserID: user?.id ?? ""),
-                  badge: realtime.navigation.badges[channel.id]
+                  badge: realtime.navigation.badges[channel.id],
+                  presence: presence(for: channel)
                 )
                 .tag(channel.id)
               }
@@ -120,21 +132,15 @@ struct WorkspaceView: View {
       }
     }
     .navigationTitle("Mattermac")
-    .safeAreaInset(edge: .bottom) {
-      HStack {
-        if realtime.isLoadingNavigation { ProgressView().controlSize(.mini) }
-        Text(realtime.state.rawValue)
-        Spacer()
-        if let message = realtime.navigationMessage ?? realtime.cacheMessage
-          ?? realtime.storage?.notice
-        {
-          Text(message).lineLimit(2)
-        }
-      }
-      .font(.caption).foregroundStyle(.secondary).padding(8)
-    }
     .toolbar {
+      Button("New conversation", systemImage: "square.and.pencil") {
+        showingNewConversation = true
+      }
+      .keyboardShortcut("n", modifiers: [.command, .shift])
       Button("Reconnect", systemImage: "arrow.clockwise") { realtime.retry() }
+    }
+    .sheet(isPresented: $showingNewConversation) {
+      NewConversationView(session: realtime.directMessages)
     }
     .focusedSceneValue(
       \.workspaceActions,
@@ -156,6 +162,20 @@ struct WorkspaceView: View {
     .onChange(of: realtime.navigation.teams) { _, _ in alignTeam() }
   }
 
+  private var connectionStatus: some View {
+    HStack {
+      if realtime.isLoadingNavigation { ProgressView().controlSize(.mini) }
+      Text(realtime.state.rawValue)
+      Spacer()
+      if let message = realtime.navigationMessage ?? realtime.cacheMessage
+        ?? realtime.storage?.notice
+      {
+        Text(message).lineLimit(2)
+      }
+    }
+    .font(.caption).foregroundStyle(.secondary).padding(8)
+  }
+
   private func alignTeam() {
     let teams = realtime.navigation.teams
     if let channel = realtime.synchronization.channels.first(where: {
@@ -165,6 +185,13 @@ struct WorkspaceView: View {
     } else if !teams.contains(where: { $0.id == selectedTeamID }) {
       selectedTeamID = teams.first?.id
     }
+  }
+
+  private func presence(for channel: MattermostChannel) -> String? {
+    guard channel.type == "D", realtime.state == .connected,
+      let peer = channel.name.components(separatedBy: "__").first(where: { $0 != user?.id })
+    else { return nil }
+    return realtime.synchronization.statuses[peer] ?? realtime.navigation.statuses[peer]
   }
 
   private func selectTeam(_ id: String?) {
@@ -191,6 +218,7 @@ private struct ChannelSidebarRow: View {
   let channel: MattermostChannel
   let title: String
   let badge: NavigationBadge?
+  let presence: String?
 
   private var symbol: String {
     switch channel.type {
@@ -206,11 +234,20 @@ private struct ChannelSidebarRow: View {
       Label(title, systemImage: symbol).lineLimit(1)
         .fontWeight(badge?.unread == true ? .semibold : .regular)
       Spacer(minLength: 4)
-      if let badge, badge.mentions > 0 {
-        Text(badge.mentions.formatted()).font(.caption.bold())
+      if let presence {
+        Image(systemName: presence == "online" ? "circle.fill" : "circle")
+          .font(.system(size: 7))
+          .foregroundStyle(presence == "online" ? Color.green : Color.secondary)
+          .help(presence).accessibilityLabel("Presence: \(presence)")
+      }
+      if let badge,
+        max(badge.mentions, channel.type == "D" || channel.type == "G" ? badge.messages : 0) > 0
+      {
+        let count = channel.type == "D" || channel.type == "G" ? badge.messages : badge.mentions
+        Text(max(count, badge.mentions).formatted()).font(.caption.bold())
           .padding(.horizontal, 6).padding(.vertical, 2)
           .background(.tint, in: Capsule()).foregroundStyle(.white)
-          .accessibilityLabel("\(badge.mentions) mentions")
+          .accessibilityLabel("\(badge.messages) unread messages, \(badge.mentions) mentions")
       } else if badge?.unread == true {
         Image(systemName: "circle.fill").font(.system(size: 7))
           .accessibilityLabel("Unread")

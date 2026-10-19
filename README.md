@@ -6,10 +6,15 @@ The goal is a lightweight app for everyday messaging that feels at home on your 
 **Early development:** native username/password sign-in, optional MFA, saved
 sessions and sign-out are available. Native team and channel sidebars show public,
 private, direct and group conversations with unread and mention indicators. The
-read-only timeline opens recent messages and loads older history as you scroll,
+timeline opens recent messages and loads older history as you scroll,
 with author names, avatars, timestamps, grouped messages, essential Markdown,
 live edits, deletions, reactions and reconnect recovery. Recent
 messages are cached across restarts, with configurable retention in Settings.
+Native message composition, durable drafts, send recovery, editing and deletion
+are available. A native thread pane supports paginated replies, separate reply
+drafts, editing, deletion and live updates.
+Find people and open direct or group conversations from the toolbar, with unread
+message counts, recent conversation ordering and server-supported user presence.
 It is not ready for daily use.
 
 Mattermac is an independent project, not affiliated with Mattermost, Inc.
@@ -44,8 +49,12 @@ with the server. An expired session requires signing in to the same account.
 Sign out before switching accounts. Sign-out removes local credentials and
 attempts server revocation; if offline, server revocation cannot be confirmed.
 
-Choose a team, then a channel or direct message after signing in. Your selected
-channel is restored after restart. Use the Conversation menu for keyboard navigation:
+Choose a team, then a channel or direct message after signing in. Use
+New conversation (Shift-Command-N) to find people,
+select one recipient for a direct message or multiple recipients for a group.
+Direct and group conversations appear across teams, newest activity first.
+Hover over a direct-message presence indicator to see the user's status.
+Your selected conversation is restored after restart. Use the Conversation menu for keyboard navigation:
 Option-Command-1 focuses teams, Option-Command-2 focuses channels, and
 Option-Command-Up/Down switches conversations. Arrow keys navigate each sidebar.
 Sidebars resize and collapse using standard macOS controls; appearance follows macOS.
@@ -61,7 +70,19 @@ Scroll upward or choose Load older messages to read history. The timeline keeps
 a bounded window; choose Latest messages to return to the live end. New messages
 wait behind that button while you read older posts. Links, inline and fenced code,
 and mentions render natively; remote Markdown images are not fetched.
-Sending, threads, attachments and desktop notifications are still planned.
+Write multiline messages below the timeline. Return sends; Shift+Return adds a
+new line. Disable Return-to-send in Settings if preferred; Command+Return always
+sends. Drafts follow each conversation and survive restart. Failed sends stay
+visible with Retry; unconfirmed deliveries are checked before offering a retry
+that could duplicate a message. Right-click your message to edit or delete it;
+right-click any message to copy its text. Server permissions and edit limits apply.
+Choose Reply in thread, a reply count, or View thread below a message to open its
+thread beside the channel. Load older replies to page through history; Latest
+replies returns to the live end. Thread drafts survive restart independently from
+channel drafts. The open thread follows app windows and returns when you switch
+back to its channel. New activity labels track live thread activity during this
+session; they do not update Mattermost's server read receipts.
+Attachments and desktop notifications are still planned.
 
 ## Development
 
@@ -109,6 +130,9 @@ formatter, describe your changes, and include screenshots for UI changes.
 - [Signing guide](docs/signing.md): signing setup and credential persistence requirements.
 - [Real-time synchronization](docs/realtime.md): connection lifecycle and recovery boundaries.
 - [Local persistence](docs/persistence.md): cache retention, migrations and durable unsent work.
+- [Message composition](docs/composition.md): drafts, sending, recovery, editing and deletion.
+- [Threads](docs/threads.md): thread history, replies, local activity indicators and recovery.
+- [Direct messages](docs/direct-messages.md): finding people, groups, presence and unread counts.
 
 ## License
 

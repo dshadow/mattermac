@@ -13,6 +13,7 @@ import Observation
   private var account: SessionAccount?
   private var outgoing: OutgoingRepository?
   private var unsent = true
+  private var outgoingRevision: UInt64 = 0
   private var paused = true
   private var generation = UUID()
 
@@ -68,7 +69,7 @@ import Observation
     }
     guard current == generation else { throw AuthenticationError.staleSession }
     unsent = try await outgoing?.hasUnsentContent() ?? true
-    // No writes are replayed here. Phase 8 will resolve submitting/uncertain server outcomes.
+    // No writes replay here. The composer reconciles uncertain outcomes when a channel opens.
     try await cache?.evict(retentionDays: retentionDays)
     guard current == generation else { throw AuthenticationError.staleSession }
     paused = false
@@ -78,12 +79,49 @@ import Observation
     guard !paused, let outgoing else { throw PersistenceError.closed }
     // Conservative while saving: logout must never skip confirmation during an in-flight write.
     unsent = true
+    outgoingRevision &+= 1
     try await outgoing.save(message)
+  }
+
+  /// Capture the original account handle before yielding. Session expiry may pause new work,
+  /// but a draft edit already accepted by the UI must finish saving to its original store.
+  func draftWriter() throws -> OutgoingRepository {
+    guard !paused, let outgoing else { throw PersistenceError.closed }
+    unsent = true
+    outgoingRevision &+= 1
+    return outgoing
+  }
+
+  func refreshOutgoingStatus() async {
+    guard !paused, let outgoing else { return }
+    let current = generation
+    let revision = outgoingRevision
+    let remaining = (try? await outgoing.hasUnsentContent()) ?? true
+    guard current == generation, revision == outgoingRevision else { return }
+    unsent = remaining
   }
 
   public func outgoingMessages() async throws -> [OutgoingMessage] {
     guard !paused, let outgoing else { throw PersistenceError.closed }
     return try await outgoing.messages()
+  }
+
+  public func outgoingMessages(channelID: String, rootID: String = "") async throws
+    -> [OutgoingMessage]
+  {
+    guard !paused, let outgoing else { throw PersistenceError.closed }
+    return try await outgoing.channelMessages(channelID, rootID: rootID)
+  }
+
+  public func removeOutgoing(id: UUID) async throws {
+    guard !paused, let outgoing else { throw PersistenceError.closed }
+    let current = generation
+    outgoingRevision &+= 1
+    let revision = outgoingRevision
+    try await outgoing.remove(id: id)
+    let remaining = try await outgoing.hasUnsentContent()
+    guard current == generation else { throw AuthenticationError.staleSession }
+    if revision == outgoingRevision { unsent = remaining }
   }
 
   public func clear(for account: SessionAccount) async throws {

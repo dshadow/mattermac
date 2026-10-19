@@ -1,17 +1,20 @@
 import Foundation
 
 public enum OutgoingState: String, Codable, Sendable {
-  case draft, queued, submitting, uncertain, sent, failed
+  case draft, sending, outcomeUnknown, sent, failed
+  // Decode records written by the pre-composer store without losing content.
+  case queued, submitting, uncertain
 }
 
-/// Local identifier is stable across restart. Future sending must reconcile uncertain outcomes
+/// Local identifier is stable across restart. The composer reconciles uncertain outcomes
 /// with Mattermost before replay; this repository never sends or automatically retries a message.
 public struct OutgoingMessage: Codable, Sendable, Equatable, Identifiable {
   public let id: UUID
   public let channelID: String
   public let rootID: String
   public let message: String
-  public let state: OutgoingState
+  public var state: OutgoingState
+  public var serverID: String? = nil
   public let createdAt: Date
   public init(
     id: UUID = UUID(), channelID: String, rootID: String = "", message: String,
@@ -67,6 +70,19 @@ public struct OutgoingRepository: Sendable {
     try await persistence.transaction { context, _ in
       try !Records.fetch(context, predicate: NSPredicate(format: "kind == 'outgoing'"), limit: 1)
         .isEmpty
+    }
+  }
+
+  public func channelMessages(_ channelID: String, rootID: String = "") async throws
+    -> [OutgoingMessage]
+  {
+    try await persistence.transaction { context, _ in
+      try Records.fetch(
+        context,
+        predicate: NSPredicate(
+          format: "kind == 'outgoing' AND channelID == %@ AND rootID == %@", channelID, rootID),
+        limit: 200, sort: [NSSortDescriptor(key: "sortAt", ascending: true)]
+      ).map { try Records.decode($0) }
     }
   }
 

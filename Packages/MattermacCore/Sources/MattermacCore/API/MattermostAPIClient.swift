@@ -91,9 +91,53 @@ public struct MattermostAPIClient: Sendable {
     return response.data
   }
 
+  /// Mattermost 11.7 uses camelCase thread cursors. Never omit perPage: default is unbounded.
+  public func threadPosts(rootID: String, before: PostCursor? = nil, token: SessionToken)
+    async throws -> ChannelPosts
+  {
+    guard !rootID.isEmpty else { throw APIError.invalidPagination }
+    var query = [
+      URLQueryItem(name: "perPage", value: "100"),
+      URLQueryItem(name: "direction", value: "up"),
+      URLQueryItem(name: "collapsedThreads", value: "true"),
+    ]
+    if let before {
+      query.append(URLQueryItem(name: "fromPost", value: before.id))
+      query.append(URLQueryItem(name: "fromCreateAt", value: String(before.createdAt)))
+    }
+    let page: ChannelPosts = try decode(
+      await send(.threadPosts, path: ["posts", rootID, "thread"], query: query, token: token))
+    // The root may be included separately from the requested reply page.
+    guard page.posts.count <= 101 else { throw APIError.decodingFailed }
+    return page
+  }
+
   /// Never automatically replay a send: a lost response can still mean the post was created.
   public func createPost(_ post: CreatePost, token: SessionToken) async throws -> MattermostPost {
     try decode(await send(.createPost, path: ["posts"], token: token, body: encode(post)))
+  }
+
+  public func editPost(id: String, message: String, token: SessionToken) async throws
+    -> MattermostPost
+  {
+    try decode(
+      await send(
+        .editPost, path: ["posts", id, "patch"], token: token,
+        body: encode(EditPost(message: message))))
+  }
+
+  public func deletePost(id: String, token: SessionToken) async throws {
+    _ = try await send(.deletePost, path: ["posts", id], token: token)
+  }
+
+  public func maximumPostSize(token: SessionToken) async throws -> Int? {
+    let config: [String: String] = try decode(
+      await send(
+        .clientConfiguration,
+        path: ["config", "client"], query: [URLQueryItem(name: "format", value: "old")],
+        token: token))
+    guard let value = config["MaxPostSize"].flatMap(Int.init), value > 0 else { return nil }
+    return value
   }
 
   public func postReactions(postID: String, token: SessionToken) async throws
@@ -121,6 +165,58 @@ public struct MattermostAPIClient: Sendable {
         body: encode(ids)))
   }
 
+  /// Includes teamless direct/group conversations. The server streams a complete membership list.
+  public func allChannels(token: SessionToken) async throws -> [MattermostChannel] {
+    let channels: [MattermostChannel] = try decode(
+      await send(.allChannels, path: ["users", "me", "channels"], token: token))
+    guard channels.count <= 10_000 else { throw APIError.decodingFailed }
+    return channels
+  }
+
+  public func channelMember(channelID: String, token: SessionToken) async throws
+    -> NavigationMembership
+  {
+    try decode(
+      await send(
+        .channelMember, path: ["channels", channelID, "members", "me"], token: token))
+  }
+
+  public func searchUsers(term: String, token: SessionToken) async throws -> [MattermostUser] {
+    let term = term.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !term.isEmpty, term.count <= 128 else { throw APIError.invalidConfiguration }
+    let users: [MattermostUser] = try decode(
+      await send(
+        .searchUsers, path: ["users", "search"], token: token,
+        body: encode(UserSearch(term: term))))
+    guard users.count <= 50 else { throw APIError.decodingFailed }
+    return users
+  }
+
+  public func openConversation(userIDs: [String], token: SessionToken) async throws
+    -> MattermostChannel
+  {
+    let ids = Array(Set(userIDs)).sorted()
+    guard (2...8).contains(ids.count), !ids.contains("") else {
+      throw APIError.invalidConfiguration
+    }
+    let direct = ids.count == 2
+    let channel: MattermostChannel = try decode(
+      await send(
+        direct ? .createDirectChannel : .createGroupChannel,
+        path: ["channels", direct ? "direct" : "group"], token: token, body: encode(ids)))
+    guard channel.type == (direct ? "D" : "G") else { throw APIError.decodingFailed }
+    return channel
+  }
+
+  public func userStatuses(ids: [String], token: SessionToken) async throws -> [UserPresence] {
+    guard !ids.isEmpty, ids.count <= 200 else { throw APIError.invalidConfiguration }
+    let statuses: [UserPresence] = try decode(
+      await send(
+        .userStatuses, path: ["users", "status", "ids"], token: token, body: encode(ids)))
+    guard statuses.count <= ids.count else { throw APIError.decodingFailed }
+    return statuses
+  }
+
   private func encode(_ body: some Encodable) throws -> Data {
     do { return try JSONEncoder().encode(body) } catch { throw APIError.encodingFailed }
   }
@@ -136,11 +232,19 @@ public struct MattermostAPIClient: Sendable {
     _ operation: APIOperation, path: [String], query: [URLQueryItem] = [],
     token: SessionToken? = nil, body: Data? = nil
   ) async throws -> HTTPResponse {
-    let isRead = ![APIOperation.login, .logout, .createPost].contains(operation)
+    let isRead = ![
+      APIOperation.login, .logout, .createPost, .editPost, .deletePost,
+      .createDirectChannel, .createGroupChannel,
+    ].contains(
+      operation)
     var request = URLRequest(
       url: try server.url(path: path, query: query),
       cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: requestTimeout)
-    request.httpMethod = isRead && operation != .usersByIDs ? "GET" : "POST"
+    request.httpMethod =
+      isRead && ![.usersByIDs, .searchUsers, .userStatuses].contains(operation)
+      ? "GET" : "POST"
+    if operation == .editPost { request.httpMethod = "PUT" }
+    if operation == .deletePost { request.httpMethod = "DELETE" }
     request.httpShouldHandleCookies = false
     request.setValue(
       operation == .avatar ? "image/png" : "application/json", forHTTPHeaderField: "Accept")

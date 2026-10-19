@@ -130,7 +130,8 @@ public struct CacheRepository: Sendable {
   public func importPosts(
     _ incoming: [MattermostPost], channelID: String, checkpoint: UUID = UUID(),
     deletedIDs: Set<String> = [], authoritativeWindow: Set<String>? = nil,
-    ticket: Int64 = .max, reactions: [MattermostReaction]? = nil, now: Date = Date()
+    ticket: Int64 = .max, reactions: [MattermostReaction]? = nil, now: Date = Date(),
+    updateChannelWindow: Bool = true
   ) async throws {
     guard incoming.count <= 200, reactions?.count ?? 0 <= 2_000 else {
       throw PersistenceError.invalidData
@@ -173,6 +174,8 @@ public struct CacheRepository: Sendable {
           sequence: sequence, now: now)
         if deleted { try Records.find(context, "post", post.id)?.setValue(nil, forKey: "payload") }
       }
+      // Thread pages share revision/tombstone storage but never replace channel navigation state.
+      guard updateChannelWindow else { return }
       var windowIDs = Set(incoming.map(\.id))
       if authoritativeWindow == nil {
         if let previous = try Records.find(context, "window", channelID) {

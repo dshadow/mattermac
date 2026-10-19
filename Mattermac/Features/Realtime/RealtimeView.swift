@@ -5,7 +5,26 @@ struct RealtimeView: View {
   let realtime: RealtimeSession
 
   var body: some View {
-    MessageTimelineView(realtime: realtime)
-      .id(realtime.synchronization.selectedChannelID)
+    HSplitView {
+      conversation
+        .frame(minWidth: 280)
+      if realtime.thread.channelID == realtime.synchronization.selectedChannelID,
+        realtime.thread.rootID != nil
+      {
+        ThreadView(realtime: realtime)
+          .frame(minWidth: 300, idealWidth: 380, maxWidth: 600)
+      }
+    }
+  }
+
+  private var conversation: some View {
+    VStack(spacing: 0) {
+      MessageTimelineView(realtime: realtime)
+        .id(realtime.synchronization.selectedChannelID)
+      if let channelID = realtime.synchronization.selectedChannelID {
+        Divider()
+        MessageComposerView(composition: realtime.composition, channelID: channelID)
+      }
+    }
   }
 }

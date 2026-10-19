@@ -1,0 +1,239 @@
+import Foundation
+import Observation
+
+/// One bounded thread window shared across app views. Read markers are local, session-only hints.
+@MainActor @Observable public final class ThreadSession {
+  public private(set) var rootID: String?
+  public private(set) var channelID: String?
+  public private(set) var root: MattermostPost?
+  public private(set) var replies: [MattermostPost] = []
+  public private(set) var isLoading = false
+  public private(set) var hasOlder = true
+  public private(set) var browsingHistory = false
+  public private(set) var notice: String?
+  public private(set) var unread: Set<String> = []
+  public let composition: MessageComposition
+  private let storage: AccountPersistence?
+  private var client: MattermostAPIClient?
+  private var token: SessionToken?
+  private var userID: String?
+  private var expire: (@MainActor () -> Void)?
+  private var invalidate: (@MainActor () -> Void)?
+  private var task: Task<Void, Never>?
+  private var generation = UUID()
+  private var changes: [String: MattermostPost] = [:]
+  private var deleted: Set<String> = []
+  private var readers: Set<UUID> = []
+
+  public init(storage: AccountPersistence?) {
+    self.storage = storage
+    composition = MessageComposition(storage: storage)
+  }
+
+  func start(
+    client: MattermostAPIClient, credential: SessionCredential,
+    publish: @escaping @MainActor (MattermostPost, Bool) async throws -> Void,
+    expire: @escaping @MainActor () -> Void,
+    invalidate: @escaping @MainActor () -> Void = {}
+  ) {
+    self.client = client
+    token = try? credential.token
+    userID = credential.userID
+    self.expire = expire
+    self.invalidate = invalidate
+    composition.start(client: client, credential: credential, publish: publish, expire: expire)
+  }
+
+  public func close() {
+    cancelLoad()
+    rootID = nil
+    channelID = nil
+    root = nil
+    replies = []
+    hasOlder = true
+    browsingHistory = false
+    readers = []
+    notice = nil
+  }
+
+  func stop() {
+    close()
+    composition.stop()
+    client = nil
+    token = nil
+    userID = nil
+    expire = nil
+    invalidate = nil
+    unread = []
+  }
+
+  func cancelLoad() {
+    generation = UUID()
+    task?.cancel()
+    task = nil
+    isLoading = false
+    changes = [:]
+    deleted = []
+  }
+
+  public func open(_ post: MattermostPost) {
+    guard !post.isSystem, post.deleteAt == 0 else { return }
+    if rootID == post.threadID, channelID == post.channelID {
+      refresh()
+      return
+    }
+    close()
+    rootID = post.threadID
+    channelID = post.channelID
+    root = post.rootID.isEmpty ? post : nil
+    refresh()
+  }
+
+  public func setReading(_ reading: Bool, reader: UUID) {
+    if reading { readers.insert(reader) } else { readers.remove(reader) }
+    if reading, !browsingHistory, let rootID { unread.remove(rootID) }
+  }
+
+  public func refresh() { load(older: false) }
+  public func loadOlder() { load(older: true) }
+
+  private func load(older: Bool) {
+    guard !isLoading, let rootID, let channelID, let client, let token else { return }
+    guard !older || hasOlder else { return }
+    let cursor = older ? replies.first.map { PostCursor(createdAt: $0.createAt, id: $0.id) } : nil
+    guard !older || cursor != nil else { return }
+    let current = UUID()
+    generation = current
+    isLoading = true
+    changes = [:]
+    deleted = []
+    notice = nil
+    task = Task { [weak self] in
+      guard let self else { return }
+      defer {
+        if generation == current {
+          isLoading = false
+          task = nil
+          changes = [:]
+          deleted = []
+        }
+      }
+      do {
+        let prior = replies
+        let cacheTicket = try await storage?.cache?.beginImport() ?? .max
+        guard generation == current, !Task.isCancelled else { return }
+        let page = try await client.threadPosts(rootID: rootID, before: cursor, token: token)
+        guard generation == current, !Task.isCancelled else { return }
+        guard
+          page.posts.values.allSatisfy({
+            $0.channelID == channelID && ($0.id == rootID || $0.rootID == rootID)
+          })
+        else { throw APIError.decodingFailed }
+        let rawReplies = page.posts.values.filter { $0.rootID == rootID }
+        let oldest = rawReplies.min(by: Self.order)
+        // Only a latest page's covered interval is authoritative. Displaced history survives.
+        let covered = Set(
+          prior.filter { post in
+            guard !older else { return false }
+            guard rawReplies.count >= 99, let oldest else { return true }
+            return (post.createAt, post.id) >= (oldest.createAt, oldest.id)
+          }.map(\.id))
+        try await storage?.cache?.importPosts(
+          Array(page.posts.values), channelID: channelID,
+          authoritativeWindow: older ? nil : covered, ticket: cacheTicket,
+          updateChannelWindow: false)
+        guard generation == current, !Task.isCancelled else { return }
+        var values = page.posts
+        if let cache = storage?.cache {
+          let accepted = try await cache.posts(ids: Array(values.keys), channelID: channelID)
+          values = Dictionary(uniqueKeysWithValues: accepted.map { ($0.id, $0) })
+        }
+        guard generation == current, !Task.isCancelled else { return }
+        for (id, post) in changes { values[id] = post }
+        for id in deleted { values[id] = nil }
+        // Reply totals are metadata and can change without a new root message revision.
+        if var acceptedRoot = values[rootID], let total = page.posts[rootID]?.replyCount {
+          acceptedRoot.replyCount = total
+          values[rootID] = acceptedRoot
+        }
+        root = values[rootID].flatMap { $0.deleteAt == 0 ? $0 : nil }
+        let incoming = values.values.filter { $0.rootID == rootID && $0.deleteAt == 0 }
+        if older {
+          var combined = Dictionary(uniqueKeysWithValues: replies.map { ($0.id, $0) })
+          for post in incoming { combined[post.id] = post }
+          for id in deleted { combined[id] = nil }
+          replies = Array(combined.values.sorted(by: Self.order).prefix(200))
+          browsingHistory = true
+        } else {
+          replies = Array(incoming.sorted(by: Self.order).suffix(200))
+          browsingHistory = false
+          if !readers.isEmpty { unread.remove(rootID) }
+        }
+        let advanced =
+          cursor.map { cursor in
+            rawReplies.contains { ($0.createAt, $0.id) < (cursor.createdAt, cursor.id) }
+          } ?? !rawReplies.isEmpty
+        hasOlder = advanced && rawReplies.count >= 99
+        if root == nil { notice = "Thread root is unavailable. Refresh to check access." }
+      } catch {
+        guard generation == current, !Task.isCancelled else { return }
+        if error as? APIError == .unauthorized {
+          expire?()
+        } else if error as? APIError == .forbidden
+          || error as? APIError == .http(status: 404, retryAfter: nil)
+        {
+          root = nil
+          replies = []
+          notice = "Thread is unavailable or access was removed."
+          if error as? APIError == .forbidden { invalidate?() }
+        } else {
+          notice = "Could not load thread. Refresh to retry."
+        }
+      }
+    }
+  }
+
+  /// Called only after account-fenced synchronization accepts a post revision.
+  func observe(_ post: MattermostPost, deleted isDeleted: Bool, live: Bool) {
+    if !post.rootID.isEmpty, live, !isDeleted, post.userID != userID,
+      post.rootID != rootID || readers.isEmpty || browsingHistory
+    {
+      if unread.count >= 200, let oldest = unread.sorted().first { unread.remove(oldest) }
+      unread.insert(post.rootID)
+    }
+    guard post.channelID == channelID, post.threadID == rootID else { return }
+    if isLoading {
+      if changes.count + deleted.count >= 1_000 {
+        cancelLoad()
+        notice = "Thread changed rapidly. Refresh to recover history."
+      } else if isDeleted {
+        deleted.insert(post.id)
+        changes[post.id] = nil
+      } else if !deleted.contains(post.id) {
+        changes[post.id] = post
+      }
+    }
+    if post.id == rootID {
+      if isDeleted { close() } else if post.updateAt >= (root?.updateAt ?? 0) { root = post }
+      return
+    }
+    if isDeleted {
+      if replies.contains(where: { $0.id == post.id }), let count = root?.replyCount {
+        root?.replyCount = max(0, count - 1)
+      }
+      replies.removeAll { $0.id == post.id }
+      return
+    }
+    if let index = replies.firstIndex(where: { $0.id == post.id }) {
+      if post.updateAt >= replies[index].updateAt { replies[index] = post }
+    } else if !browsingHistory {
+      if let count = root?.replyCount { root?.replyCount = count + 1 }
+      replies.append(post)
+      replies = Array(replies.sorted(by: Self.order).suffix(200))
+    }
+  }
+
+  private static func order(_ lhs: MattermostPost, _ rhs: MattermostPost) -> Bool {
+    (lhs.createAt, lhs.id) < (rhs.createAt, rhs.id)
+  }
+}

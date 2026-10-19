@@ -82,12 +82,14 @@ public struct MattermostChannel: Codable, Sendable, Equatable, Identifiable {
   /// Keep unknown future channel types decodable.
   public let type: String
   public var totalMsgCount: Int? = nil
+  public var lastPostAt: Int64? = nil
 
   enum CodingKeys: String, CodingKey {
     case id, name, type
     case teamID = "team_id"
     case displayName = "display_name"
     case totalMsgCount = "total_msg_count"
+    case lastPostAt = "last_post_at"
   }
 }
 
@@ -104,6 +106,11 @@ public struct MattermostPost: Codable, Sendable, Equatable, Identifiable {
   public let hasReactions: Bool?
   public var type: String? = nil
   public var editAt: Int64? = nil
+  public var props: PostCorrelation? = nil
+  public var pendingPostID: String? = nil
+  public var replyCount: Int? = nil
+
+  public var threadID: String { rootID.isEmpty ? id : rootID }
 
   public var isSystem: Bool { type?.hasPrefix("system_") == true }
 
@@ -127,6 +134,9 @@ public struct MattermostPost: Codable, Sendable, Equatable, Identifiable {
 
   enum CodingKeys: String, CodingKey {
     case id, message, type
+    case props
+    case pendingPostID = "pending_post_id"
+    case replyCount = "reply_count"
     case editAt = "edit_at"
     case userID = "user_id"
     case channelID = "channel_id"
@@ -150,16 +160,31 @@ public struct CreatePost: Encodable, Sendable {
   public let channelID: String
   public let message: String
   public let rootID: String?
+  public let props: PostCorrelation?
+  public let pendingPostID: String?
 
-  public init(channelID: String, message: String, rootID: String? = nil) {
+  public init(channelID: String, message: String, rootID: String? = nil, correlationID: UUID? = nil)
+  {
     self.channelID = channelID
     self.message = message
     self.rootID = rootID
+    props = correlationID.map { PostCorrelation(clientID: $0.uuidString) }
+    pendingPostID = correlationID?.uuidString
   }
 
   enum CodingKeys: String, CodingKey {
     case message
+    case props
+    case pendingPostID = "pending_post_id"
     case channelID = "channel_id"
     case rootID = "root_id"
   }
 }
+
+/// Retain only our opaque correlation marker, never arbitrary plugin properties.
+public struct PostCorrelation: Codable, Sendable, Equatable {
+  public let clientID: String?
+  enum CodingKeys: String, CodingKey { case clientID = "mattermac_client_id" }
+}
+
+struct EditPost: Encodable { let message: String }

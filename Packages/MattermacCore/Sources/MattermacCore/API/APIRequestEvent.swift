@@ -3,6 +3,9 @@ import OSLog
 public enum APIOperation: String, Sendable {
   case login, logout, currentUser, teams, channels, channelPosts, createPost, postReactions
   case channelMemberships, usersByIDs, avatar
+  case editPost, deletePost, clientConfiguration, threadPosts
+  case allChannels, channelMember, searchUsers, createDirectChannel, createGroupChannel,
+    userStatuses
 }
 
 /// Fixed operation names and numeric metadata only. No account or server identifiers.

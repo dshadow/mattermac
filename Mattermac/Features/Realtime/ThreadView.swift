@@ -1,0 +1,124 @@
+import MattermacCore
+import SwiftUI
+
+struct ThreadView: View {
+  let realtime: RealtimeSession
+  @Environment(\.scenePhase) private var scenePhase
+  @State private var reader = UUID()
+  @State private var deleting: MattermostPost?
+  @State private var nearBottom = true
+  private var thread: ThreadSession { realtime.thread }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack {
+        Text("Thread").font(.headline)
+        Spacer()
+        Button("Latest replies", systemImage: "arrow.clockwise") { latest() }
+          .labelStyle(.iconOnly).disabled(thread.isLoading)
+        Button("Close thread", systemImage: "xmark") { thread.close() }
+          .labelStyle(.iconOnly)
+      }.padding()
+      Divider()
+      if let notice = thread.notice {
+        Text(notice).font(.callout).foregroundStyle(.secondary).padding()
+      }
+      ScrollViewReader { proxy in
+        ScrollView {
+          LazyVStack(alignment: .leading, spacing: 8) {
+            if let root = thread.root { row(root) }
+            Divider()
+            if thread.isLoading {
+              ProgressView("Loading thread…").padding()
+            } else if thread.hasOlder {
+              Button("Load older replies") { thread.loadOlder() }.padding()
+            }
+            ForEach(thread.replies) { post in row(post).id(post.id) }
+            Color.clear.frame(height: 1).id("thread-bottom")
+          }
+        }
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+          geometry.contentSize.height - geometry.visibleRect.maxY < 100
+        } action: { _, value in
+          nearBottom = value
+          thread.setReading(scenePhase == .active && value, reader: reader)
+        }
+        .onChange(of: thread.replies.last?.id) { _, _ in
+          if nearBottom, !thread.browsingHistory {
+            proxy.scrollTo("thread-bottom", anchor: .bottom)
+          }
+        }
+      }
+      if thread.browsingHistory || thread.rootID.map({ thread.unread.contains($0) }) == true {
+        Button("New activity · Latest replies") { latest() }.padding(8)
+      }
+      Divider()
+      if let channelID = thread.channelID, let rootID = thread.rootID {
+        MessageComposerView(composition: thread.composition, channelID: channelID, rootID: rootID)
+          .disabled(thread.root == nil)
+      }
+    }
+    .accessibilityLabel("Message thread")
+    .onAppear { thread.setReading(scenePhase == .active && nearBottom, reader: reader) }
+    .onChange(of: scenePhase) { _, phase in
+      thread.setReading(phase == .active && nearBottom, reader: reader)
+    }
+    .onChange(of: thread.rootID) { _, _ in
+      nearBottom = true
+      thread.setReading(scenePhase == .active, reader: reader)
+    }
+    .onDisappear { thread.setReading(false, reader: reader) }
+    .sheet(
+      item: Binding(
+        get: { thread.composition.editing },
+        set: { if $0 == nil { thread.composition.cancelEditing() } }
+      )
+    ) { post in
+      MessageEditView(composition: thread.composition, post: post)
+    }
+    .alert(
+      "Delete reply?",
+      isPresented: Binding(
+        get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+      )
+    ) {
+      Button("Cancel", role: .cancel) { deleting = nil }
+      Button("Delete", role: .destructive) {
+        guard let post = deleting else { return }
+        deleting = nil
+        Task { await thread.composition.delete(post) }
+      }
+    } message: {
+      Text("This removes the message from the conversation.")
+    }
+  }
+
+  private func latest() {
+    nearBottom = true
+    thread.setReading(scenePhase == .active, reader: reader)
+    thread.refresh()
+  }
+
+  private func row(_ post: MattermostPost) -> some View {
+    MessageRowView(
+      post: post, grouped: false, author: realtime.authors[post.userID],
+      avatar: realtime.avatars[post.userID], reactions: []
+    )
+    .contextMenu {
+      Button("Copy message") {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(post.message, forType: .string)
+      }
+      if post.userID == thread.composition.userID, !post.isSystem {
+        Button("Edit message…") { thread.composition.beginEditing(post) }
+          .disabled(thread.composition.isBusy)
+        Button("Delete message…", role: .destructive) { deleting = post }
+          .disabled(thread.composition.isBusy)
+      }
+    }
+    .task(id: "\(post.userID)-\(realtime.state == .connected)") {
+      await realtime.loadAuthor(post.userID)
+    }
+  }
+}

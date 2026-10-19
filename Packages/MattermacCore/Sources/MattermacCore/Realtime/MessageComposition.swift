@@ -14,6 +14,8 @@ import Observation
   public private(set) var maximumLength: Int?
   public private(set) var userID: String?
   public private(set) var editing: MattermostPost?
+  /// Latest confirmed outgoing message, used to reveal a send in its conversation.
+  public private(set) var lastSentPost: MattermostPost?
   private let storage: AccountPersistence?
   private var client: MattermostAPIClient?
   private var token: SessionToken?
@@ -53,6 +55,7 @@ import Observation
     text = ""
     pending = []
     editing = nil
+    lastSentPost = nil
     notice = nil
     isBusy = false
     isSaving = false
@@ -338,6 +341,7 @@ import Observation
     try await storage.removeOutgoing(id: record.id)
     guard current == generation else { return }
     pending.removeAll { $0.id == record.id }
+    lastSentPost = post
   }
 
   private func replace(_ record: OutgoingMessage) {

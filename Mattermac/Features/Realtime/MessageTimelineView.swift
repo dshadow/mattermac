@@ -131,6 +131,21 @@ struct MessageTimelineView: View {
         .onChange(of: realtime.synchronization.arrivalRevision) { _, _ in
           if !nearBottom || realtime.synchronization.isBrowsingHistory { unseen += 1 }
         }
+        .onChange(of: realtime.composition.lastSentPost?.id) { _, _ in
+          guard let post = realtime.composition.lastSentPost,
+            post.channelID == realtime.synchronization.selectedChannelID
+          else { return }
+          unseen = 0
+          nearBottom = true
+          if realtime.synchronization.isBrowsingHistory
+            || realtime.synchronization.hasDeferredMessages
+          {
+            initialized = false
+            realtime.showRecentMessages()
+          } else {
+            proxy.scrollTo("timeline-bottom", anchor: .bottom)
+          }
+        }
         .overlay {
           if posts.isEmpty {
             if realtime.state == .connecting || realtime.state == .synchronizing {

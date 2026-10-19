@@ -141,6 +141,35 @@ private actor CompositionTransport: HTTPTransport {
   try await f.storage.clear(for: f.account)
 }
 
+@Test @MainActor func confirmedSendsRevealTheirConversationAndFailuresDoNot() async throws {
+  let f = try await CompositionFixture()
+  #expect(f.composer.lastSentPost == nil)
+  f.composer.updateText("first")
+  await f.composer.send()
+  let first = try #require(f.composer.lastSentPost)
+  #expect(first.channelID == "channel")
+  #expect(first.message == "first")
+
+  await f.transport.setMode(.reject)
+  f.composer.updateText("rejected")
+  await f.composer.send()
+  #expect(f.composer.lastSentPost?.id == first.id)
+  let failed = try #require(f.composer.pending.first)
+  await f.transport.setMode(.success)
+  await f.composer.retry(failed.id)
+  #expect(f.composer.lastSentPost?.id != first.id)
+  #expect(f.composer.lastSentPost?.message == "rejected")
+
+  await f.composer.selectChannel("other", rootID: "thread")
+  f.composer.updateText("reply")
+  await f.composer.send()
+  #expect(f.composer.lastSentPost?.channelID == "other")
+  #expect(f.composer.lastSentPost?.rootID == "thread")
+  f.composer.stop()
+  #expect(f.composer.lastSentPost == nil)
+  try await f.storage.clear(for: f.account)
+}
+
 @Test(arguments: [false, true]) @MainActor
 func timeoutRecoveryNeverAutomaticallyResubmits(accepted: Bool) async throws {
   let f = try await CompositionFixture()

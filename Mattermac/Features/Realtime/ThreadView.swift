@@ -49,6 +49,19 @@ struct ThreadView: View {
             proxy.scrollTo("thread-bottom", anchor: .bottom)
           }
         }
+        .onChange(of: thread.composition.lastSentPost?.id) { _, _ in
+          guard let post = thread.composition.lastSentPost,
+            post.channelID == thread.channelID, post.rootID == thread.rootID
+          else { return }
+          nearBottom = true
+          if thread.browsingHistory { latest() }
+          proxy.scrollTo("thread-bottom", anchor: .bottom)
+        }
+        .onChange(of: thread.browsingHistory) { _, browsing in
+          if !browsing, nearBottom {
+            proxy.scrollTo("thread-bottom", anchor: .bottom)
+          }
+        }
       }
       if thread.browsingHistory || thread.rootID.map({ thread.unread.contains($0) }) == true {
         Button("New activity · Latest replies") { latest() }.padding(8)

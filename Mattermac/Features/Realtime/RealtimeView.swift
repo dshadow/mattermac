@@ -19,8 +19,14 @@ struct RealtimeView: View {
 
   private var conversation: some View {
     VStack(spacing: 0) {
-      MessageTimelineView(realtime: realtime)
-        .id(realtime.synchronization.selectedChannelID)
+      if realtime.search.contextChannelID == realtime.synchronization.selectedChannelID,
+        realtime.search.focusedPostID != nil
+      {
+        SearchContextView(realtime: realtime)
+      } else {
+        MessageTimelineView(realtime: realtime)
+          .id(realtime.synchronization.selectedChannelID)
+      }
       if let channelID = realtime.synchronization.selectedChannelID {
         Divider()
         MessageComposerView(composition: realtime.composition, channelID: channelID)

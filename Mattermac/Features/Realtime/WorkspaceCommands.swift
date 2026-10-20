@@ -6,6 +6,8 @@ struct WorkspaceActions {
   var nextChannel: () -> Void
   var previousChannel: () -> Void
   var reconnect: () -> Void
+  var searchMessages: () -> Void
+  var searchChannels: () -> Void
 }
 
 private struct WorkspaceActionsKey: FocusedValueKey {
@@ -26,6 +28,11 @@ struct WorkspaceCommands: Commands {
     SidebarCommands()
     CommandMenu("Conversation") {
       Group {
+        Button("Find Channel…") { actions?.searchChannels() }
+          .keyboardShortcut("f", modifiers: .command)
+        Button("Search Messages…") { actions?.searchMessages() }
+          .keyboardShortcut("f", modifiers: [.command, .shift])
+        Divider()
         Button("Focus Teams") { actions?.focusTeams() }
           .keyboardShortcut("1", modifiers: [.command, .option])
         Button("Focus Channels") { actions?.focusChannels() }

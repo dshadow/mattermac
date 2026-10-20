@@ -2,14 +2,22 @@ import MattermacCore
 import SwiftUI
 
 struct CacheSettingsView: View {
-  @AppStorage("sendWithEnter") private var sendWithEnter = true
+  @AppStorage("sendWithEnter") private var sendWithEnter = false
+  @AppStorage("showTeamLabels") private var showTeamLabels = false
   let persistence: AccountPersistence
   let activeChannelID: String?
+  let notifications: NativeNotifications
 
   var body: some View {
     Form {
-      Toggle("Return sends messages", isOn: $sendWithEnter)
-      Text("Shift+Return always inserts a new line. Command+Return sends messages.")
+      Toggle("Show team labels", isOn: $showTeamLabels)
+      Button("Enable Notifications…") { Task { await notifications.requestPermission() } }
+      Text(notifications.permissionMessage).font(.caption).foregroundStyle(.secondary)
+      Picker("Send message with", selection: $sendWithEnter) {
+        Text("Command+Return").tag(false)
+        Text("Return").tag(true)
+      }
+      Text("Command+Return always sends messages. Return inserts a new line unless selected above.")
         .font(.caption).foregroundStyle(.secondary)
       Picker(
         "Keep cached messages",

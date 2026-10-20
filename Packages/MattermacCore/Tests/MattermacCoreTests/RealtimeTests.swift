@@ -106,6 +106,9 @@ private final class TestSocketTransport: WebSocketTransport {
 private actor RealtimeHTTP: HTTPTransport {
   var teamlessDirectMessages = false
   var presenceDenied = false
+  var identityFailure: APIError?
+  var identityRequests = 0
+  func failIdentity(_ error: APIError?) { identityFailure = error }
   func useTeamlessDirectMessages(denyPresence: Bool = false) {
     teamlessDirectMessages = true
     presenceDenied = denyPresence
@@ -146,6 +149,8 @@ private actor RealtimeHTTP: HTTPTransport {
       mentions = 0
       json = #"{"status":"OK"}"#
     } else if path.hasSuffix("/users/me") {
+      identityRequests += 1
+      if let identityFailure { throw identityFailure }
       json = #"{"id":"user1","username":"tester"}"#
     } else if path.hasSuffix("/users/logout") {
       json = "{}"
@@ -195,9 +200,52 @@ private actor RealtimeHTTP: HTTPTransport {
       data: Data(json.utf8),
       response: HTTPURLResponse(
         url: request.url!, statusCode: unauthorized ? 401 : (forbidden ? 403 : 200),
-        httpVersion: nil, headerFields: nil
+        httpVersion: nil,
+        headerFields: path.hasSuffix("/image") ? ["Content-Type": "image/png"] : nil
       )!)
   }
+}
+
+@Test @MainActor func reconnectPreservesRateLimitDeadlineAcrossManualRetryAndNetworkChange()
+  async throws
+{
+  let http = RealtimeHTTP()
+  await http.failIdentity(.rateLimited(retryAfter: 120))
+  let sockets = TestSocketTransport([])
+  let delays = Mutex<[TimeInterval]>([])
+  let session = RealtimeSession(
+    transport: sockets,
+    makeClient: { try MattermostAPIClient(server: $0, transport: http, log: { _ in }) },
+    sleep: { delay in
+      delays.withLock { $0.append(delay) }
+      try await Task.sleep(for: .seconds(60))
+    }, random: { 0 })
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.state == .reconnecting }
+  #expect(session.connectionMessage?.contains("limiting") == true)
+  session.retry()
+  try await eventually { delays.withLock { $0.contains { $0 > 110 } } }
+  session.networkChanged(available: false)
+  session.networkChanged(available: true)
+  try await eventually { delays.withLock { $0.filter { $0 > 110 }.count == 2 } }
+  #expect(await http.identityRequests == 1)
+  #expect(sockets.requests.isEmpty)
+}
+
+@Test @MainActor func dnsFailureShowsSafeMessageAndRecoversWhenServerReturns() async throws {
+  let http = RealtimeHTTP()
+  await http.failIdentity(.network(code: URLError.dnsLookupFailed.rawValue))
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let session = realtime(sockets: TestSocketTransport([socket]), http: http)
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.connectionMessage?.contains("DNS") == true }
+  await http.failIdentity(nil)
+  try await eventually { session.state == .connected }
+  #expect(session.connectionMessage == nil)
+  #expect(session.synchronization.posts.count == 1)
 }
 
 @Test @MainActor func teamlessDirectMessagesRecoverHistoryUnreadPresenceAndLivePosts() async throws
@@ -263,6 +311,24 @@ private func realtimeCredential() throws -> SessionCredential {
     transport: sockets, authentication: authentication,
     makeClient: { try MattermostAPIClient(server: $0, transport: http, log: { _ in }) },
     sleep: { _ in try await Task.sleep(for: .milliseconds(10)) }, random: { 0.5 })
+}
+
+@Test @MainActor func teamIconsLoadOnceAndClearWhenAccountStops() async throws {
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let http = RealtimeHTTP()
+  let session = realtime(sockets: TestSocketTransport([socket]), http: http)
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.state == .connected }
+  await session.loadTeamIcon("team1")
+  #expect(session.teamIcons["team1"] == Data("synthetic-image".utf8))
+  await http.deny()
+  await session.loadTeamIcon("team1")
+  #expect(session.teamIcons["team1"] != nil)
+  session.stop()
+  #expect(session.teamIcons.isEmpty)
+  await session.loadTeamIcon("team1")
+  #expect(session.teamIcons.isEmpty)
 }
 
 @Test @MainActor func historyPagingRetriesAndFencesLateResponsesAfterStop() async throws {
@@ -980,6 +1046,33 @@ private actor DelayedIdentityHTTP: HTTPTransport {
     WebSocketEvent.decode(eventBytes("reaction_removed", data: ["reaction": reactionJSON])),
     origin: .recovery, userID: "user1")
   sync.commit(posts, reactions: [reaction], ticket: ticket)
+  #expect(sync.reactions.isEmpty)
+}
+
+@Test @MainActor func olderReactionsOverlayEventsBeforeIncomingPostsBecomeVisible() throws {
+  let sync = SynchronizationCoordinator()
+  sync.setChannels([try channel()])
+  sync.commit(try page([postJSON()]), ticket: try #require(sync.beginImport()))
+  let ticket = try #require(sync.beginImport())
+  let json = #"{"post_id":"older","user_id":"other","emoji_name":"smile"}"#
+  let reaction = try JSONDecoder().decode(MattermostReaction.self, from: Data(json.utf8))
+  try sync.apply(
+    WebSocketEvent.decode(eventBytes("reaction_removed", data: ["reaction": json])),
+    origin: .live, userID: "me")
+  // An unrelated publication must not discard events for the pending history page.
+  try sync.apply(
+    WebSocketEvent.decode(eventBytes("post_edited", data: ["post": postJSON(revision: 20)])),
+    origin: .live, userID: "me")
+  sync.prepend(try page([postJSON("older")]), reactions: [reaction], ticket: ticket)
+  #expect(sync.posts.contains { $0.id == "older" })
+  #expect(sync.reactions.isEmpty)
+  let next = try #require(sync.beginImport())
+  sync.prepend(try page([postJSON("older")]), reactions: [reaction], ticket: next)
+  #expect(sync.reactions == [reaction])
+  try sync.apply(
+    WebSocketEvent.decode(
+      eventBytes("post_deleted", data: ["post": postJSON("older", deleted: 30)])),
+    origin: .live, userID: "me")
   #expect(sync.reactions.isEmpty)
 }
 

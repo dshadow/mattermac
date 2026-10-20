@@ -10,7 +10,8 @@ struct WorkspaceConnectionStatusView: View {
       if realtime.isLoadingNavigation { ProgressView().controlSize(.mini) }
       Text(realtime.state.rawValue)
       Spacer()
-      if let message = realtime.readStateMessage ?? realtime.navigationMessage ?? realtime
+      if let message = realtime.connectionMessage ?? realtime.readStateMessage ?? realtime
+        .navigationMessage ?? realtime
         .cacheMessage
         ?? realtime.storage?.notice
       {

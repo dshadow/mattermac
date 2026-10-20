@@ -15,6 +15,7 @@ public struct OutgoingMessage: Codable, Sendable, Equatable, Identifiable {
   public let message: String
   public var state: OutgoingState
   public var serverID: String? = nil
+  public var fileIDs: [String]? = nil
   public let createdAt: Date
   public init(
     id: UUID = UUID(), channelID: String, rootID: String = "", message: String,

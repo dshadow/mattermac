@@ -13,8 +13,22 @@ messages are cached across restarts, with configurable retention in Settings.
 Native message composition, durable drafts, send recovery, editing and deletion
 are available. A native thread pane supports paginated replies, separate reply
 drafts, editing, deletion and live updates.
+Connection errors explain DNS, certificate, permission and server failures. Unconfirmed sends
+are preserved for delivery checks; unsaved drafts block normal Quit until saving succeeds.
+Reaction chips show counts and your participation; click to add/remove a reaction
+or use the searchable picker for standard and server custom emoji.
 Find people and open direct or group conversations from the toolbar, with unread
 message counts, recent conversation ordering and server-supported user presence.
+Native notifications support mentions and direct/group messages while the app is
+running and connected. Click a notification to open its conversation or thread.
+Notifications respect server desktop settings, muted channels and Do Not Disturb;
+macOS controls permission, Focus and sounds. Notification text hides message contents.
+The Dock badge counts mentions and unread direct/group messages. No new notifications
+arrive while Mattermac is fully quit. See [notification details](docs/notifications.md).
+Global message search opens from the toolbar or Shift-Command-F. Results show message
+text and conversation context; opening one shows its historical context in the original
+conversation. Search supports server syntax and pagination where the backend allows it.
+See [search details](docs/search.md).
 It is not ready for daily use.
 
 Mattermac is an independent project, not affiliated with Mattermost, Inc.
@@ -57,7 +71,14 @@ Hover over a direct-message presence indicator to see the user's status.
 Your selected conversation is restored after restart. Use the Conversation menu for keyboard navigation:
 Option-Command-1 focuses teams, Option-Command-2 focuses channels, and
 Option-Command-Up/Down switches conversations. Arrow keys navigate each sidebar.
+Command-F focuses the channel filter in the current team, including direct and group
+conversations. Return opens the first match; Escape clears the filter. This searches
+joined conversations by name, without making a server request.
 Sidebars resize and collapse using standard macOS controls; appearance follows macOS.
+Mattermac uses one main window. Close, minimize, zoom and full screen use standard
+macOS controls; reopen the main window from the Window menu. Settings (Command-comma)
+and About Mattermac are available in the application menu. Text supports native
+selection, copy/paste and context menus; important controls expose accessibility labels.
 Unread and mention indicators reflect server state, including reads from other clients.
 Channels are marked read when the active window shows the latest messages; loading
 history or leaving the window in the background does not mark them read. Muted
@@ -75,9 +96,9 @@ strikethrough, headings, quotes, lists, tables, links, inline and fenced code,
 mentions and channel references. Common code languages receive syntax highlighting.
 Standard emoji and server custom emoji render inline; unavailable custom emoji
 keep their text aliases. Remote Markdown images are not fetched.
-Write multiline messages below the timeline. Return sends; Shift+Return adds a
-new line. Disable Return-to-send in Settings if preferred; Command+Return always
-sends. Drafts follow each conversation and survive restart. Failed sends stay
+Write multiline messages below the timeline. Command+Return sends by default;
+Return adds a new line. Select Return in Settings to send with Return instead. Command+Return always
+sends from the editor you are typing in. Drafts follow each conversation and survive restart. Failed sends stay
 visible with Retry; unconfirmed deliveries are checked before offering a retry
 that could duplicate a message. Right-click your message to edit or delete it;
 right-click any message to copy its text. Server permissions and edit limits apply.
@@ -87,7 +108,13 @@ replies returns to the live end. Thread drafts survive restart independently fro
 channel drafts. The open thread follows app windows and returns when you switch
 back to its channel. New activity labels track live thread activity during this
 session; they do not update Mattermost's server read receipts.
-Attachments and desktop notifications are still planned.
+Attach files with the paperclip, drop files onto the composer, or paste clipboard
+images. Uploads show progress and can be canceled; uploaded attachments remain in
+saved drafts until sent or removed. Messages can contain files without text.
+Image thumbnails open a native preview. Download saves a file to your chosen
+location; Open downloads and opens supported file types with their macOS application.
+Transfers respect server limits and a local 128 MiB file/cache limit. Large images
+use reduced previews; exported downloads remain yours after sign-out.
 
 ## Development
 

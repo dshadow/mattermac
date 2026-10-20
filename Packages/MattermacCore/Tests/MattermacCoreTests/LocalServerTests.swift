@@ -15,6 +15,217 @@ private enum LocalServerTestError: Error {
   case missingCredentials, invalidSecret, acceptanceFailed
 }
 
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MATTERMAC_LOCAL_SEARCH"] == "1"))
+@MainActor func localComposeSearch() async throws {
+  let env = ProcessInfo.processInfo.environment
+  guard let login = env["MATTERMOST_TEST_USERNAME"] ?? env["MATTERMOST_TEST_EMAIL"],
+    let password = env["MATTERMOST_TEST_PASSWORD"]
+  else { throw LocalServerTestError.missingCredentials }
+  let code =
+    try env["MATTERMOST_TEST_TOTP_SECRET"].map(localTestCode)
+    ?? env["MATTERMOST_TEST_MFA_CODE"] ?? ""
+  let server = try MattermostServer("http://127.0.0.1:8065", allowInsecureLocalhost: true)
+  let api = try MattermostAPIClient(server: server)
+  let loginSession = try await api.login(
+    LoginCredentials(loginID: login, password: password, mfaCode: code))
+  let token = loginSession.token
+  var channelID: String?
+  var posts: [MattermostPost] = []
+  let realtime = RealtimeSession(allowInsecureLocalhost: true)
+  func cleanup() async {
+    realtime.stop()
+    for post in posts.reversed() { try? await api.deletePost(id: post.id, token: token) }
+    if let channelID, let url = try? server.url(path: ["channels", channelID]) {
+      var request = URLRequest(url: url)
+      request.httpMethod = "DELETE"
+      request.setValue("Bearer " + token.value, forHTTPHeaderField: "Authorization")
+      _ = try? await URLSessionHTTPTransport().send(request)
+    }
+    try? await api.logout(token: token)
+  }
+  do {
+    let team = try #require(try await api.teams(token: token).first)
+    let suffix = UUID().uuidString.lowercased()
+    let channelName = "mattermac-phase16-" + suffix
+    var request = URLRequest(url: try server.url(path: ["channels"]))
+    request.httpMethod = "POST"
+    request.setValue("Bearer " + token.value, forHTTPHeaderField: "Authorization")
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.httpBody = try JSONSerialization.data(withJSONObject: [
+      "team_id": team.id, "name": channelName,
+      "display_name": "Mattermac synthetic search acceptance", "type": "P",
+    ])
+    let response = try await URLSessionHTTPTransport().send(request)
+    try #require(response.response.statusCode == 201)
+    let channel = try JSONDecoder().decode(MattermostChannel.self, from: response.data)
+    channelID = channel.id
+    let term = "searchfixture" + suffix.replacingOccurrences(of: "-", with: "")
+    for _ in 0..<3 {
+      posts.append(
+        try await api.createPost(
+          CreatePost(channelID: channel.id, message: term + " synthetic context"), token: token))
+    }
+    let credential = SessionCredential(server: server, userID: loginSession.user.id, token: token)
+    let initialSearch = try await api.searchPosts(terms: term, token: token)
+    #expect(initialSearch.posts.count == 3)
+    let filteredSearch = try await api.searchPosts(
+      terms: "\(term) in:\(channelName)", teamID: team.id, token: token)
+    #expect(filteredSearch.posts.count == 3)
+    realtime.start(credential: credential, unauthorized: { Issue.record("Search session expired") })
+    try await waitForLocalConnection(realtime)
+    // Exercise unchanged server syntax and global search, with SQL indexing allowed to settle.
+    for _ in 0..<30 {
+      await realtime.search.search(term)
+      if realtime.search.results.count == 3 { break }
+      try await Task.sleep(for: .milliseconds(200))
+    }
+    try #require(
+      Set(realtime.search.results.map(\.id)) == Set(posts.map(\.id)),
+      "Search notice: \(realtime.search.message ?? "none")")
+    #expect(!realtime.search.hasNext)
+    let target = try #require(posts.first)
+    try #require(await realtime.search.open(target))
+    #expect(realtime.synchronization.selectedChannelID == channel.id)
+    #expect(realtime.search.focusedPostID == target.id)
+    #expect(Set(posts.map(\.id)).isSubset(of: Set(realtime.search.context.map(\.id))))
+    #expect(realtime.readReceipt == nil)
+    realtime.search.closeContext()
+    await cleanup()
+  } catch {
+    await cleanup()
+    throw error
+  }
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MATTERMAC_LOCAL_ATTACHMENTS"] == "1"))
+@MainActor func localComposeAttachments() async throws {
+  let env = ProcessInfo.processInfo.environment
+  guard let login = env["MATTERMOST_TEST_USERNAME"] ?? env["MATTERMOST_TEST_EMAIL"],
+    let password = env["MATTERMOST_TEST_PASSWORD"]
+  else { throw LocalServerTestError.missingCredentials }
+  let code =
+    try env["MATTERMOST_TEST_TOTP_SECRET"].map(localTestCode)
+    ?? env["MATTERMOST_TEST_MFA_CODE"] ?? ""
+  let server = try MattermostServer("http://127.0.0.1:8065", allowInsecureLocalhost: true)
+  let api = try MattermostAPIClient(server: server)
+  let loginSession = try await api.login(
+    LoginCredentials(loginID: login, password: password, mfaCode: code))
+  let credential = SessionCredential(
+    server: server, userID: loginSession.user.id, token: loginSession.token)
+  var directory = URL(fileURLWithPath: #filePath)
+  for _ in 0..<5 { directory.deleteLastPathComponent() }
+  directory.appendPathComponent("tmp/attachment-local-tests/" + UUID().uuidString)
+  try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+  let account = SessionAccount(serverAddress: credential.serverAddress, userID: credential.userID)
+  let storage = AccountPersistence(root: directory)
+  try await storage.reconcile(for: account)
+  let first = RealtimeSession(storage: storage, allowInsecureLocalhost: true)
+  let second = RealtimeSession(allowInsecureLocalhost: true)
+  var channelID: String?
+  var postIDs: [String] = []
+  func request(_ method: String, _ path: [String], body: Data? = nil) async throws -> HTTPResponse {
+    var request = URLRequest(url: try server.url(path: path))
+    request.httpMethod = method
+    request.httpBody = body
+    request.setValue("Bearer " + loginSession.token.value, forHTTPHeaderField: "Authorization")
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    return try await URLSessionHTTPTransport().send(request)
+  }
+  func cleanup() async {
+    first.stop()
+    second.stop()
+    for id in postIDs.reversed() { try? await api.deletePost(id: id, token: loginSession.token) }
+    if let channelID { _ = try? await request("DELETE", ["channels", channelID]) }
+    try? await storage.clear(for: account)
+    try? await api.logout(token: loginSession.token)
+    try? FileManager.default.removeItem(at: directory)
+  }
+  func wait(_ condition: () -> Bool) async throws {
+    for _ in 0..<300 {
+      if condition() { return }
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    throw LocalServerTestError.acceptanceFailed
+  }
+  do {
+    let team = try #require(try await api.teams(token: loginSession.token).first)
+    let response = try await request(
+      "POST", ["channels"],
+      body: JSONSerialization.data(withJSONObject: [
+        "team_id": team.id, "name": "mattermac-phase14-" + UUID().uuidString.lowercased(),
+        "display_name": "Mattermac synthetic attachment acceptance", "type": "P",
+      ]))
+    try #require(response.response.statusCode == 201)
+    let channel = try JSONDecoder().decode(MattermostChannel.self, from: response.data)
+    channelID = channel.id
+    for session in [first, second] {
+      session.start(
+        credential: credential, unauthorized: { Issue.record("Attachment session expired") })
+      try await waitForLocalConnection(session)
+      session.selectChannel(channel.id)
+      try await waitForLocalConnection(session)
+    }
+    await first.composition.selectChannel(channel.id)
+    let source = directory.appendingPathComponent("synthetic.txt")
+    let bytes = Data("Synthetic Phase 14 attachment\n".utf8)
+    try bytes.write(to: source)
+    first.composition.upload([source])
+    try await wait { !first.composition.isUploading }
+    #expect(first.composition.uploadNotice == nil)
+    try #require(first.composition.fileIDs.count == 1)
+    let fileID = first.composition.fileIDs[0]
+    await first.composition.send()
+    let root = try #require(first.composition.lastSentPost)
+    postIDs.append(root.id)
+    #expect(root.message.isEmpty)
+    try await wait {
+      second.synchronization.posts.contains { $0.id == root.id && $0.fileIDs == [fileID] }
+    }
+    let files = first.composition.attachments
+    let info = try await files.info(fileID)
+    #expect(info.size == bytes.count && info.name == "synthetic.txt")
+    #expect(AttachmentValidation.canOpen(info))
+    let exported = directory.appendingPathComponent("exported.txt")
+    try await files.export(info, to: exported)
+    #expect(try Data(contentsOf: exported) == bytes)
+    // A real server-generated thumbnail/preview from a native clipboard PNG.
+    first.composition.pasteImage(try syntheticAttachmentPNG())
+    try await wait {
+      first.composition.fileIDs.count == 1 && !first.composition.isUploading
+    }
+    let imageID = first.composition.fileIDs[0]
+    first.composition.updateText("Synthetic Phase 14 image")
+    await first.composition.send()
+    postIDs.append(try #require(first.composition.lastSentPost).id)
+    let image = try await files.info(imageID)
+    #expect(image.isImage)
+    var thumbnail: Data?
+    for _ in 0..<20 {
+      thumbnail = try? await files.image(image)
+      if thumbnail != nil { break }
+      try await Task.sleep(for: .milliseconds(250))
+    }
+    #expect(thumbnail != nil)
+    #expect(try await files.image(image, preview: true).isEmpty == false)
+    first.thread.open(root)
+    try await wait { !first.thread.isLoading }
+    await first.thread.composition.selectChannel(channel.id, rootID: root.id)
+    first.thread.composition.upload([source])
+    try await wait { first.thread.composition.uploadProgress == nil }
+    try #require(first.thread.composition.fileIDs.count == 1)
+    await first.thread.composition.send()
+    let reply = try #require(first.thread.composition.lastSentPost)
+    postIDs.append(reply.id)
+    #expect(reply.rootID == root.id && reply.fileIDs?.count == 1)
+    let recovered = try await api.threadPosts(rootID: root.id, token: loginSession.token)
+    #expect(recovered.posts[reply.id]?.fileIDs == reply.fileIDs)
+  } catch {
+    await cleanup()
+    throw error
+  }
+  await cleanup()
+}
+
 /// Uses synthetic peers supplied by the loopback-only fixture script.
 @Test(.enabled(if: ProcessInfo.processInfo.environment["MATTERMAC_LOCAL_DIRECT_MESSAGES"] == "1"))
 @MainActor func localComposeDirectMessages() async throws {
@@ -40,10 +251,14 @@ private enum LocalServerTestError: Error {
   var createdPosts: [(id: String, token: SessionToken)] = []
   let first = RealtimeSession(storage: storage, allowInsecureLocalhost: true)
   let second = RealtimeSession(allowInsecureLocalhost: true)
+  var ownerNotifications: [ConversationNotification] = []
+  var peerNotifications: [ConversationNotification] = []
+  first.notifications.deliver = { ownerNotifications.append($0) }
+  second.notifications.deliver = { peerNotifications.append($0) }
   func cleanup() async {
     first.stop()
     second.stop()
-    for post in createdPosts {
+    for post in createdPosts.reversed() {
       do { try await api.deletePost(id: post.id, token: post.token) } catch {
         Issue.record("Could not delete a synthetic acceptance post")
       }
@@ -99,6 +314,8 @@ private enum LocalServerTestError: Error {
     let sent = try #require(
       second.synchronization.posts.first { $0.message == "Synthetic Phase 10 direct message" })
     createdPosts.append((sent.id, owner.token))
+    try await wait { peerNotifications.contains { $0.id == sent.id } }
+    #expect(!ownerNotifications.contains { $0.id == sent.id })
     let reply = try await api.createPost(
       CreatePost(channelID: direct.id, message: "Synthetic peer response"), token: peerSession.token
     )
@@ -174,6 +391,15 @@ private enum LocalServerTestError: Error {
     try await wait {
       second.state == .connected && second.synchronization.posts.contains { $0.id == missed.id }
     }
+    #expect(!peerNotifications.contains { $0.id == missed.id })
+    let afterReconnect = try await api.createPost(
+      CreatePost(
+        channelID: group.id, message: "Synthetic Phase 15 @\(peer.username)",
+        rootID: groupPost.id), token: owner.token)
+    createdPosts.append((afterReconnect.id, owner.token))
+    try await wait { peerNotifications.contains { $0.id == afterReconnect.id } }
+    #expect(peerNotifications.first { $0.id == afterReconnect.id }?.mentioned == true)
+    #expect(peerNotifications.filter { $0.id == afterReconnect.id }.count == 1)
     try await wait {
       let conversations = NavigationSnapshot.recentConversations(
         first.synchronization.channels.filter {
@@ -363,6 +589,162 @@ private enum LocalServerTestError: Error {
     try await wait { !second.thread.isLoading }
     #expect(second.thread.replies.count == 106)
     #expect(second.thread.replies.count <= 200)
+  } catch {
+    await cleanup()
+    throw error
+  }
+  await cleanup()
+}
+
+/// Two native sessions plus a separate REST caller; synthetic writes remain loopback-only.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MATTERMAC_LOCAL_REACTIONS"] == "1"))
+@MainActor func localComposeReactions() async throws {
+  let env = ProcessInfo.processInfo.environment
+  guard let login = env["MATTERMOST_TEST_USERNAME"] ?? env["MATTERMOST_TEST_EMAIL"],
+    let password = env["MATTERMOST_TEST_PASSWORD"]
+  else { throw LocalServerTestError.missingCredentials }
+  let code =
+    try env["MATTERMOST_TEST_TOTP_SECRET"].map(localTestCode)
+    ?? env["MATTERMOST_TEST_MFA_CODE"] ?? ""
+  let server = try MattermostServer("http://127.0.0.1:8065", allowInsecureLocalhost: true)
+  let api = try MattermostAPIClient(server: server)
+  let owner = try await api.login(
+    LoginCredentials(loginID: login, password: password, mfaCode: code))
+  let credential = SessionCredential(server: server, userID: owner.user.id, token: owner.token)
+  let first = RealtimeSession(allowInsecureLocalhost: true)
+  let second = RealtimeSession(allowInsecureLocalhost: true)
+  var channelID: String?
+  var rootID: String?
+  var emojiID: String?
+  func request(
+    _ method: String, _ path: [String], body: Data? = nil,
+    type: String = "application/json"
+  ) async throws -> HTTPResponse {
+    var value = URLRequest(url: try server.url(path: path))
+    value.httpMethod = method
+    value.httpBody = body
+    value.setValue("Bearer " + owner.token.value, forHTTPHeaderField: "Authorization")
+    value.setValue(type, forHTTPHeaderField: "Content-Type")
+    return try await URLSessionHTTPTransport().send(value)
+  }
+  func cleanup() async {
+    first.stop()
+    second.stop()
+    if let rootID { try? await api.deletePost(id: rootID, token: owner.token) }
+    if let channelID { _ = try? await request("DELETE", ["channels", channelID]) }
+    if let emojiID { _ = try? await request("DELETE", ["emoji", emojiID]) }
+    // Retire only this account's strictly named synthetic fixtures from interrupted runs.
+    if let response = try? await request(
+      "POST", ["emoji", "search"],
+      body: JSONSerialization.data(withJSONObject: ["term": "phase13_"])),
+      response.response.statusCode == 200,
+      let values = try? JSONSerialization.jsonObject(with: response.data) as? [[String: Any]]
+    {
+      for value in values {
+        guard value["creator_id"] as? String == owner.user.id,
+          let name = value["name"] as? String,
+          name.range(of: #"^phase13_[a-f0-9]{32}$"#, options: .regularExpression) != nil,
+          let id = value["id"] as? String
+        else { continue }
+        _ = try? await request("DELETE", ["emoji", id])
+      }
+    }
+    try? await api.logout(token: owner.token)
+  }
+  func wait(_ condition: () -> Bool) async throws {
+    for _ in 0..<300 {
+      if condition() { return }
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    throw LocalServerTestError.acceptanceFailed
+  }
+  do {
+    let team = try #require(try await api.teams(token: owner.token).first)
+    let response = try await request(
+      "POST", ["channels"],
+      body: JSONSerialization.data(withJSONObject: [
+        "team_id": team.id, "name": "mattermac-phase13-" + UUID().uuidString.lowercased(),
+        "display_name": "Mattermac synthetic reaction acceptance", "type": "P",
+      ]))
+    try #require(response.response.statusCode == 201)
+    let channel = try JSONDecoder().decode(MattermostChannel.self, from: response.data)
+    channelID = channel.id
+    let root = try await api.createPost(
+      CreatePost(channelID: channel.id, message: "Synthetic Phase 13 root"), token: owner.token)
+    rootID = root.id
+    let reply = try await api.createPost(
+      CreatePost(channelID: channel.id, message: "Synthetic Phase 13 reply", rootID: root.id),
+      token: owner.token)
+    for session in [first, second] {
+      session.start(
+        credential: credential, unauthorized: { Issue.record("Local reaction token expired") })
+      try await waitForLocalConnection(session)
+      session.selectChannel(channel.id)
+      try await waitForLocalConnection(session)
+      session.thread.open(root)
+    }
+    try await wait { !first.thread.isLoading && !second.thread.isLoading }
+    try #require(first.thread.notice == nil && second.thread.notice == nil)
+    let reaction = MattermostReaction(userID: owner.user.id, postID: reply.id, emojiName: "+1")
+    await first.reactions.set("+1", on: reply, added: true)
+    try await wait { second.thread.reactions.contains(reaction) }
+    #expect(first.thread.reactions.contains(reaction))
+    #expect(try await api.postReactions(postID: reply.id, token: owner.token).contains(reaction))
+    #expect(first.reactions.notices.isEmpty)
+    try await api.removeReaction(reaction, token: owner.token)
+    try await wait {
+      !first.thread.reactions.contains(reaction) && !second.thread.reactions.contains(reaction)
+    }
+    let rootReaction = MattermostReaction(
+      userID: owner.user.id, postID: root.id, emojiName: "heart")
+    try await api.addReaction(rootReaction, token: owner.token)
+    try await wait { second.synchronization.reactions.contains(rootReaction) }
+    second.suspend()
+    try await api.removeReaction(rootReaction, token: owner.token)
+    try await api.addReaction(reaction, token: owner.token)
+    second.resume()
+    try await waitForLocalConnection(second)
+    try await wait { !second.thread.isLoading }
+    #expect(!second.synchronization.reactions.contains(rootReaction))
+    #expect(second.thread.reactions.contains(reaction))
+    await second.reactions.set("+1", on: reply, added: false)
+    try await wait { !first.thread.reactions.contains(reaction) }
+    #expect(try await api.postReactions(postID: reply.id, token: owner.token).isEmpty)
+
+    // Upload a tiny synthetic image to validate custom selection and authenticated image fetch.
+    let name = "phase13_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    let boundary = "Mattermac" + UUID().uuidString
+    let metadata = try JSONSerialization.data(withJSONObject: [
+      "name": name, "creator_id": owner.user.id,
+    ])
+    var multipart = Data(
+      "--\(boundary)\r\nContent-Disposition: form-data; name=\"emoji\"\r\n\r\n".utf8)
+    multipart.append(metadata)
+    multipart.append(
+      Data(
+        "\r\n--\(boundary)\r\nContent-Disposition: form-data; name=\"image\"; filename=\"fixture.png\"\r\nContent-Type: image/png\r\n\r\n"
+          .utf8))
+    multipart.append(
+      try #require(
+        Data(
+          base64Encoded:
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
+        )))
+    multipart.append(Data("\r\n--\(boundary)--\r\n".utf8))
+    let uploaded = try await request(
+      "POST", ["emoji"], body: multipart,
+      type: "multipart/form-data; boundary=\(boundary)")
+    try #require((200...299).contains(uploaded.response.statusCode))
+    let custom = try JSONDecoder().decode(MattermostEmoji.self, from: uploaded.data)
+    emojiID = custom.id
+    #expect(try await second.reactions.customEmoji(matching: name).contains(custom))
+    await second.messageEmoji.load([name])
+    #expect(second.messageEmoji.images[name] != nil)
+    await second.reactions.set(name, on: root, added: true)
+    let customReaction = MattermostReaction(userID: owner.user.id, postID: root.id, emojiName: name)
+    try await wait { first.thread.reactions.contains(customReaction) }
+    await first.reactions.set(name, on: root, added: false)
+    try await wait { !second.thread.reactions.contains(customReaction) }
   } catch {
     await cleanup()
     throw error

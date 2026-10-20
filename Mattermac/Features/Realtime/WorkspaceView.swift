@@ -5,9 +5,12 @@ struct WorkspaceView: View {
   let realtime: RealtimeSession
   let user: MattermostUser?
   let serverAddress: String
+  @AppStorage("showTeamLabels") private var showTeamLabels = false
   @State private var selectedTeamID: String?
   @State private var columnVisibility: NavigationSplitViewVisibility = .all
   @State private var showingNewConversation = false
+  @State private var showingSearch = false
+  @State private var channelQuery = ""
   @FocusState private var focus: WorkspaceFocus?
 
   private var channels: [MattermostChannel] {
@@ -20,6 +23,15 @@ struct WorkspaceView: View {
 
   private var selectedChannel: MattermostChannel? {
     channels.first { $0.id == realtime.synchronization.selectedChannelID }
+  }
+
+  private var filteredChannels: [MattermostChannel] {
+    let query = channelQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    return channels.filter {
+      query.isEmpty || $0.name.localizedStandardContains(query)
+        || realtime.navigation.title(for: $0, currentUserID: user?.id ?? "")
+          .localizedStandardContains(query)
+    }
   }
 
   var body: some View {
@@ -36,11 +48,20 @@ struct WorkspaceView: View {
         List(selection: Binding(get: { selectedTeamID }, set: selectTeam)) {
           Section("Teams") {
             ForEach(realtime.navigation.teams) { team in
+              let title = team.displayName.isEmpty ? team.name : team.displayName
               HStack {
-                Label(
-                  team.displayName.isEmpty ? team.name : team.displayName, systemImage: "person.3"
-                )
-                .lineLimit(1)
+                Label {
+                  if showTeamLabels { Text(title).lineLimit(1) }
+                } icon: {
+                  if let data = realtime.teamIcons[team.id], let image = NSImage(data: data) {
+                    Image(nsImage: image).resizable().scaledToFit()
+                      .frame(width: 40, height: 40)
+                      .clipShape(RoundedRectangle(cornerRadius: 4))
+                  } else {
+                    Image(systemName: "person.3").frame(width: 40, height: 40)
+                  }
+                }
+                .accessibilityLabel(title)
                 Spacer()
                 if realtime.synchronization.channels.contains(where: {
                   $0.teamID == team.id && realtime.navigation.badges[$0.id]?.unread == true
@@ -49,7 +70,9 @@ struct WorkspaceView: View {
                     .accessibilityLabel("Unread channels")
                 }
               }
+              .help(title)
               .tag(team.id)
+              .task { await realtime.loadTeamIcon(team.id) }
             }
           }
         }
@@ -76,40 +99,61 @@ struct WorkspaceView: View {
       }
       .navigationSplitViewColumnWidth(min: 140, ideal: 180, max: 260)
     } content: {
-      List(
-        selection: Binding(
-          get: { selectedChannel?.id },
-          set: { if let id = $0 { realtime.selectChannel(id) } })
-      ) {
-        ForEach(ChannelGroup.allCases, id: \.self) { group in
-          let items = channels.filter { group.contains($0) }
-          if !items.isEmpty {
-            Section(group.rawValue) {
-              ForEach(items) { channel in
-                ChannelSidebarRow(
-                  channel: channel,
-                  title: realtime.navigation.title(for: channel, currentUserID: user?.id ?? ""),
-                  badge: realtime.navigation.badges[channel.id],
-                  presence: presence(for: channel)
-                )
-                .equatable()
-                .tag(channel.id)
+      VStack(spacing: 0) {
+        TextField("Find channel or conversation", text: $channelQuery)
+          .textFieldStyle(.roundedBorder)
+          .focused($focus, equals: .channelSearch)
+          .accessibilityLabel("Find channel or conversation")
+          .onSubmit {
+            if let channel = filteredChannels.first {
+              realtime.selectChannel(channel.id)
+              focus = .channels
+            }
+          }
+          .onExitCommand {
+            channelQuery = ""
+            focus = .channels
+          }
+          .padding(8)
+        List(
+          selection: Binding(
+            get: { selectedChannel?.id },
+            set: { if let id = $0 { realtime.selectChannel(id) } })
+        ) {
+          ForEach(ChannelGroup.allCases, id: \.self) { group in
+            let items = filteredChannels.filter { group.contains($0) }
+            if !items.isEmpty {
+              Section(group.rawValue) {
+                ForEach(items) { channel in
+                  ChannelSidebarRow(
+                    channel: channel,
+                    title: realtime.navigation.title(for: channel, currentUserID: user?.id ?? ""),
+                    badge: realtime.navigation.badges[channel.id],
+                    presence: presence(for: channel)
+                  )
+                  .equatable()
+                  .tag(channel.id)
+                }
               }
             }
           }
         }
-      }
-      .listStyle(.sidebar)
-      .focused($focus, equals: .channels)
-      .accessibilityLabel("Channels and conversations")
-      .overlay {
-        if channels.isEmpty {
-          if realtime.state == .connecting || realtime.state == .synchronizing {
-            ProgressView("Loading channels…")
-          } else {
-            ContentUnavailableView(
-              "No channels", systemImage: "number",
-              description: Text("Choose a team or join a channel on your Mattermost server."))
+        .listStyle(.sidebar)
+        .focused($focus, equals: .channels)
+        .accessibilityLabel("Channels and conversations")
+        .overlay {
+          if filteredChannels.isEmpty {
+            if !channelQuery.isEmpty {
+              ContentUnavailableView.search(text: channelQuery)
+            } else {
+              if realtime.state == .connecting || realtime.state == .synchronizing {
+                ProgressView("Loading channels…")
+              } else {
+                ContentUnavailableView(
+                  "No channels", systemImage: "number",
+                  description: Text("Choose a team or join a channel on your Mattermost server."))
+              }
+            }
           }
         }
       }
@@ -134,6 +178,7 @@ struct WorkspaceView: View {
     }
     .navigationTitle("Mattermac")
     .toolbar {
+      Button("Search messages", systemImage: "magnifyingglass") { showingSearch = true }
       Button("New conversation", systemImage: "square.and.pencil") {
         showingNewConversation = true
       }
@@ -143,6 +188,7 @@ struct WorkspaceView: View {
     .sheet(isPresented: $showingNewConversation) {
       NewConversationView(session: realtime.directMessages)
     }
+    .sheet(isPresented: $showingSearch) { MessageSearchView(realtime: realtime) }
     .focusedSceneValue(
       \.workspaceActions,
       WorkspaceActions(
@@ -155,7 +201,11 @@ struct WorkspaceView: View {
           focus = .channels
         },
         nextChannel: { moveChannel(by: 1) }, previousChannel: { moveChannel(by: -1) },
-        reconnect: { realtime.retry() })
+        reconnect: { realtime.retry() }, searchMessages: { showingSearch = true },
+        searchChannels: {
+          columnVisibility = .all
+          focus = .channelSearch
+        })
     )
     .onChange(of: realtime.synchronization.selectedChannelID, initial: true) { _, _ in
       alignTeam()
@@ -184,6 +234,7 @@ struct WorkspaceView: View {
   private func selectTeam(_ id: String?) {
     guard let id, id != selectedTeamID else { return }
     selectedTeamID = id
+    channelQuery = ""
     if let channel = realtime.synchronization.channels.first(where: { $0.teamID == id }) {
       realtime.selectChannel(channel.id)
     }
@@ -199,7 +250,7 @@ struct WorkspaceView: View {
   }
 }
 
-private enum WorkspaceFocus: Hashable { case teams, channels }
+private enum WorkspaceFocus: Hashable { case teams, channels, channelSearch }
 
 private struct ChannelSidebarRow: View, Equatable {
   let channel: MattermostChannel

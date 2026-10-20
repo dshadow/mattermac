@@ -10,10 +10,14 @@ struct MessageRowView: View {
   let avatar: Data?
   let reactions: Set<MattermostReaction>
   var emoji: MessageEmojiStore? = nil
+  var reactionSession: ReactionSession? = nil
+  var reactionsEnabled = false
+  var attachments: AttachmentSession? = nil
 
   private var date: Date { Date(timeIntervalSince1970: Double(post.createAt) / 1_000) }
   private var name: String {
     guard let author else { return "Unknown author" }
+    if (author.deleteAt ?? 0) > 0 { return "Deactivated user" }
     let full = [author.firstName, author.lastName].compactMap { $0 }
       .filter { !$0.isEmpty }.joined(separator: " ")
     return full.isEmpty ? "@\(author.username)" : full
@@ -46,17 +50,26 @@ struct MessageRowView: View {
             Text("edited").font(.caption).foregroundStyle(.secondary)
           }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(
+          "\(post.isSystem ? "System" : name), \(date.formatted()), \((post.editAt ?? 0) > 0 ? "edited" : "")"
+        )
         MessageTextView(message: post.message, emoji: emoji)
           .foregroundStyle(post.isSystem ? .secondary : .primary)
-        if !reactions.isEmpty {
-          Text(reactions.map { ":\($0.emojiName):" }.sorted().joined(separator: " "))
-            .font(.caption).foregroundStyle(.secondary)
+        if let attachments, let ids = post.fileIDs, !ids.isEmpty {
+          MessageAttachmentsView(ids: ids, session: attachments)
+        }
+        if !post.isSystem, !reactions.isEmpty || reactionSession != nil {
+          MessageReactionsView(
+            post: post, values: reactions, session: reactionSession, emoji: emoji,
+            enabled: reactionsEnabled)
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
     }
     .padding(.horizontal, 8).padding(.top, grouped ? 4 : 14).padding(.bottom, 4)
-    .accessibilityElement(children: .combine)
+    .contentShape(Rectangle())
+    .accessibilityElement(children: .contain)
   }
 
   private func thumbnail(_ data: Data) -> NSImage? {

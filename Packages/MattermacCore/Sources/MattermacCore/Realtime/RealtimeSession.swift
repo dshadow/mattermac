@@ -25,7 +25,11 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   public let thread: ThreadSession
   public let directMessages = DirectMessageSession()
   public let messageEmoji = MessageEmojiStore()
+  public let reactions = ReactionSession()
+  public let notifications = NotificationSession()
+  public let search = MessageSearchSession()
   public private(set) var cacheMessage: String?
+  public private(set) var connectionMessage: String?
   public let storage: AccountPersistence?
   public private(set) var navigation = NavigationSnapshot()
   public private(set) var navigationMessage: String?
@@ -38,6 +42,9 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   public private(set) var historyMessage: String?
   public private(set) var authors: [String: MattermostUser] = [:]
   public private(set) var avatars: [String: Data] = [:]
+  public private(set) var teamIcons: [String: Data] = [:]
+  private var teamIconRequests: Set<String> = []
+  private var teamIconGeneration = UUID()
   private var historyWorker: Task<Void, Never>?
   private var historyTaskID: UUID?
   private var historyCursor: String?
@@ -62,6 +69,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   private var runID = UUID()
   private var sleeping = false
   private var networkAvailable = true
+  private var retryNotBefore: Date?
 
   public init(
     storage: AccountPersistence? = nil,
@@ -93,12 +101,52 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     if self.credential == credential, worker != nil { return }
     stop()
     self.credential = credential
+    notifications.start(userID: credential.userID)
     self.unauthorized = unauthorized
     if let server = try? MattermostServer(
       credential.serverAddress, allowInsecureLocalhost: allowInsecureLocalhost),
       let client = try? makeClient(server)
     {
       if let token = try? credential.token { messageEmoji.start(client: client, token: token) }
+      reactions.start(
+        client: client, credential: credential,
+        publish: { [weak self] reaction, added, channelID in
+          guard let self, self.credential == credential else {
+            throw AuthenticationError.staleSession
+          }
+          let current = self.runID
+          let encoded = String(decoding: try JSONEncoder().encode(reaction), as: UTF8.self)
+          let bytes = try JSONSerialization.data(withJSONObject: [
+            "event": added ? "reaction_added" : "reaction_removed",
+            "data": ["reaction": encoded], "broadcast": ["channel_id": channelID],
+          ])
+          let event = try WebSocketEvent.decode(bytes)
+          guard try await self.persist(event, current: current), self.isCurrent(current) else {
+            throw AuthenticationError.staleSession
+          }
+          try self.synchronization.apply(event, origin: .recovery, userID: credential.userID)
+        },
+        expire: { [weak self] in
+          guard let self else { return }
+          let callback = self.unauthorized
+          self.stop()
+          callback?()
+        })
+      search.start(
+        client: client, credential: credential,
+        publish: { [weak self] channel in
+          guard let self, self.credential == credential else { return }
+          if !self.synchronization.channels.contains(where: { $0.id == channel.id }) {
+            self.synchronization.setChannels(self.synchronization.channels + [channel])
+          }
+          self.selectChannel(channel.id)
+        },
+        expire: { [weak self] in
+          guard let self else { return }
+          let callback = self.unauthorized
+          self.stop()
+          callback?()
+        })
       directMessages.start(
         client: client, credential: credential,
         publish: { [weak self] channel in
@@ -154,6 +202,9 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   }
 
   public func stop() {
+    search.stop()
+    notifications.stop()
+    reactions.stop()
     messageEmoji.stop()
     directMessages.stop()
     composition.stop()
@@ -164,11 +215,14 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     synchronization.reset()
     state = .stopped
     cacheMessage = nil
+    connectionMessage = nil
+    retryNotBefore = nil
     navigation = NavigationSnapshot()
     navigationMessage = nil
     readStateMessage = nil
     authors = [:]
     avatars = [:]
+    clearTeamIcons()
     authorRequests = []
     authorOrder = []
   }
@@ -177,6 +231,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     guard synchronization.channels.contains(where: { $0.id == id }),
       synchronization.selectedChannelID != id
     else { return }
+    search.closeContext()
     synchronization.selectChannel(id)
     restart()
   }
@@ -185,7 +240,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
 
   /// Views must additionally require a key, active window at the bottom of the timeline.
   public var readReceipt: ReadReceipt? {
-    guard state == .connected, !isLoadingHistory,
+    guard search.contextChannelID == nil, state == .connected, !isLoadingHistory,
       !synchronization.isBrowsingHistory, !synchronization.hasDeferredMessages,
       let channelID = synchronization.selectedChannelID,
       let checkpoint = synchronization.checkpoint
@@ -257,6 +312,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
         let client = try makeClient(server)
         var page = try await client.olderPosts(
           channelID: ticket.channelID, before: cursor, token: credential.token)
+        let baseline = try await client.recoverReactions(page, token: credential.token)
         guard isCurrent(current) else { return }
         let oldestIncoming = page.posts.values.filter {
           $0.channelID == ticket.channelID && ($0.createAt, $0.id) < (oldest.createAt, oldest.id)
@@ -271,7 +327,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
             posts: Dictionary(uniqueKeysWithValues: accepted.map { ($0.id, $0) }))
         }
         guard isCurrent(current) else { return }
-        if synchronization.prepend(page, ticket: ticket) {
+        if synchronization.prepend(page, reactions: baseline, ticket: ticket) {
           hasOlderMessages = oldestIncoming != nil && oldestIncoming?.id != cursor
           historyCursor = oldestIncoming?.id
         }
@@ -290,6 +346,44 @@ private enum MembershipInvalidation: Error { case refreshRequired }
         }
       }
     }
+  }
+
+  /// Load only visible team icons, using the current account's authenticated API client.
+  public func loadTeamIcon(_ id: String) async {
+    let generation = teamIconGeneration
+    while teamIconRequests.count >= 4 {
+      do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+      guard generation == teamIconGeneration else { return }
+    }
+    guard !id.isEmpty, teamIcons[id] == nil, !teamIconRequests.contains(id),
+      let credential
+    else { return }
+    teamIconRequests.insert(id)
+    defer { if generation == teamIconGeneration { teamIconRequests.remove(id) } }
+    do {
+      let server = try MattermostServer(
+        credential.serverAddress, allowInsecureLocalhost: allowInsecureLocalhost)
+      let client = try makeClient(server)
+      let data = try await client.teamIcon(teamID: id, token: credential.token)
+      guard generation == teamIconGeneration, !Task.isCancelled else { return }
+      if teamIcons.count >= 64, let evicted = teamIcons.keys.first {
+        teamIcons[evicted] = nil
+      }
+      teamIcons[id] = data
+    } catch {
+      guard generation == teamIconGeneration, !Task.isCancelled else { return }
+      if error as? APIError == .unauthorized {
+        let callback = unauthorized
+        stop()
+        callback?()
+      }
+    }
+  }
+
+  private func clearTeamIcons() {
+    teamIconGeneration = UUID()
+    teamIcons = [:]
+    teamIconRequests = []
   }
 
   /// Called by visible rows only. No avatar disk cache or third-party image requests.
@@ -352,6 +446,9 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   }
 
   private func cancelRun() {
+    search.closeContext()
+    notifications.invalidateSettings()
+    reactions.cancelPending()
     thread.cancelLoad()
     runID = UUID()
     acknowledgedRead = nil
@@ -418,6 +515,16 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     }
     var failures = 0
     while isCurrent(current) {
+      if let deadline = retryNotBefore {
+        do {
+          // Keep server guidance across Retry, sleep/wake and network route changes.
+          while deadline.timeIntervalSinceNow > 0 {
+            try await sleep(min(deadline.timeIntervalSinceNow, 86_400))
+            guard isCurrent(current) else { return }
+          }
+          retryNotBefore = nil
+        } catch { return }
+      }
       let connectedAt = Date()
       do {
         let server = try MattermostServer(
@@ -426,7 +533,9 @@ private enum MembershipInvalidation: Error { case refreshRequired }
         // A close frame need not explain token expiry. REST verifies identity before each dial.
         let user = try await client.currentUser(token: credential.token)
         guard isCurrent(current) else { return }
-        guard user.id == credential.userID else { throw APIError.unauthorized }
+        guard user.id == credential.userID, (user.deleteAt ?? 0) == 0 else {
+          throw APIError.unauthorized
+        }
         try await storage?.cache?.saveIdentity(user, teams: [])
         guard isCurrent(current) else { return }
         var request = URLRequest(url: try server.webSocketURL(), timeoutInterval: 15)
@@ -444,6 +553,9 @@ private enum MembershipInvalidation: Error { case refreshRequired }
         }
       } catch {
         guard isCurrent(current) else { return }
+        reactions.cancelPending()
+        search.closeContext()
+        thread.cancelLoad()
         historyWorker?.cancel()
         historyWorker = nil
         historyTaskID = nil
@@ -465,11 +577,13 @@ private enum MembershipInvalidation: Error { case refreshRequired }
         {
           historyPermissionDenied = false
           authorGeneration = UUID()
+          clearTeamIcons()
           authors = [:]
           avatars = [:]
           authorOrder = []
           authorRequests = []
           synchronization.setChannels([])
+          search.clearSearch()
           thread.close()
           navigation = NavigationSnapshot()
           do { try await storage?.invalidatePermissions() } catch {
@@ -484,6 +598,12 @@ private enum MembershipInvalidation: Error { case refreshRequired }
         // Reset backoff only after a stable connection, never on a short-lived hello.
         if Date().timeIntervalSince(connectedAt) >= 60 { failures = 0 }
         state = .reconnecting
+        connectionMessage =
+          (error as? APIError)?.recoveryMessage
+          ?? "Connection interrupted. Recovering recent messages automatically."
+        if let minimum = (error as? APIError)?.retryMinimum {
+          retryNotBefore = Date().addingTimeInterval(minimum)
+        }
         let delay = WebSocketBackoff().delay(attempt: failures, randomUnit: random())
         failures = min(failures + 1, 5)
         do { try await sleep(delay) } catch { return }
@@ -531,6 +651,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       if try await persist(event, current: current) {
         guard isCurrent(current) else { throw CancellationError() }
         try synchronization.apply(event, origin: .recovery, userID: credential.userID)
+        try notifications.accept(event, origin: .recovery)
       }
     }
     try await withThrowingTaskGroup(of: Void.self) { group in
@@ -562,15 +683,28 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       guard isCurrent(current) else { return }
       guard try sequence.accept(event) else { continue }
       if event.event == "hello" { throw WebSocketFailure.sequenceGap }
+      if ["preferences_changed", "preference_changed", "channel_member_updated", "user_updated"]
+        .contains(event.event ?? "")
+      {
+        notifications.invalidateSettings()
+      }
+      if event.event == "user_updated" {
+        authorGeneration = UUID()
+        authorRequests = []
+        authors = [:]
+        avatars = [:]
+        authorOrder = []
+      }
       try checkPermissions(event)
       guard try await persist(event, current: current) else { continue }
       guard isCurrent(current) else { return }
       let refresh = try synchronization.apply(
         event, origin: state == .connected ? .live : .recovery, userID: userID)
+      try notifications.accept(event, origin: state == .connected ? .live : .recovery)
       if [
         "posted", "post_deleted", "channel_viewed", "multiple_channels_viewed", "post_unread",
         "thread_read_changed",
-        "preferences_changed", "preference_changed", "channel_member_updated",
+        "preferences_changed", "preference_changed", "channel_member_updated", "user_updated",
       ].contains(event.event ?? "") {
         scheduleNavigationRefresh(current: current)
       }
@@ -619,7 +753,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       let cacheTicket = try await cache?.beginImport() ?? .max
       let page = try await client.channelPosts(
         channelID: ticket.channelID, page: PostPage(size: 200), token: token)
-      let reactions = try await recoverReactions(page, client: client, token: token)
+      let reactions = try await client.recoverReactions(page, token: token)
       guard isCurrent(current) else { throw CancellationError() }
       let checkpoint = UUID()
       try await cache?.importPosts(
@@ -642,10 +776,14 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     }
     guard isCurrent(current) else { throw CancellationError() }
     state = .connected
+    connectionMessage = nil
     if let channelID = thread.channelID, !channels.keys.contains(channelID) {
       thread.close()
     } else {
       thread.refresh()
+    }
+    if let channelID = search.contextChannelID, !channels.keys.contains(channelID) {
+      search.closeContext()
     }
     cacheMessage = nil
     scheduleNavigationRefresh(current: current)
@@ -676,6 +814,8 @@ private enum MembershipInvalidation: Error { case refreshRequired }
             credential.serverAddress, allowInsecureLocalhost: allowInsecureLocalhost)
           let client = try makeClient(server)
           var snapshot = NavigationSnapshot()
+          let notificationUser = try await client.currentUser(token: credential.token)
+          var notificationMembers: [String: NavigationMembership] = [:]
           snapshot.teams = navigation.teams
           let joined = try await client.allChannels(token: credential.token)
           let indexed = Dictionary(joined.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -683,6 +823,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
             let members = try await client.channelMemberships(
               teamID: team.id, token: credential.token)
             for member in members {
+              notificationMembers[member.channelID] = member
               if let channel = indexed[member.channelID] {
                 snapshot.badges[channel.id] = NavigationSnapshot.badge(
                   channel: channel, member: member)
@@ -697,6 +838,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
           {
             let member = try await client.channelMember(
               channelID: channel.id, token: credential.token)
+            notificationMembers[member.channelID] = member
             snapshot.badges[channel.id] = NavigationSnapshot.badge(channel: channel, member: member)
             guard isCurrent(current) else { return }
           }
@@ -714,10 +856,12 @@ private enum MembershipInvalidation: Error { case refreshRequired }
             guard isCurrent(current) else { return }
           }
           // Presence is optional; forbidden/unsupported presence must not hide conversations.
-          for offset in stride(from: 0, to: ids.count, by: 200) {
+          let presenceIDs = ids + [credential.userID]
+          for offset in stride(from: 0, to: presenceIDs.count, by: 200) {
             do {
               for status in try await client.userStatuses(
-                ids: Array(ids[offset..<min(offset + 200, ids.count)]), token: credential.token)
+                ids: Array(presenceIDs[offset..<min(offset + 200, presenceIDs.count)]),
+                token: credential.token)
               {
                 snapshot.statuses[status.userID] = status.status
               }
@@ -731,6 +875,9 @@ private enum MembershipInvalidation: Error { case refreshRequired }
           let selected = synchronization.selectedChannelID
           synchronization.setChannels(joined)
           if navigation != snapshot { navigation = snapshot }
+          notifications.configure(
+            user: notificationUser, channels: joined, members: notificationMembers,
+            navigation: snapshot)
           navigationMessage = nil
           if selected != synchronization.selectedChannelID {
             restart()
@@ -774,14 +921,18 @@ private enum MembershipInvalidation: Error { case refreshRequired }
         guard accepted == post else { return false }
       }
       thread.observe(post, deleted: deleted, live: state == .connected && event.event == "posted")
+      search.observe(post, deleted: deleted)
     case "reaction_added", "reaction_removed":
       let reaction = try event.embedded(event.data?.reaction, as: MattermostReaction.self)
+      reactions.observe(reaction)
       if let channelID = synchronization.selectedChannelID,
         synchronization.posts.contains(where: { $0.id == reaction.postID })
       {
         try await cache?.applyReaction(
           reaction, added: event.event == "reaction_added", channelID: channelID)
       }
+      guard isCurrent(current) else { throw CancellationError() }
+      try thread.observeReaction(reaction, added: event.event == "reaction_added")
     default: break
     }
     return true
@@ -797,6 +948,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       throw AuthenticationError.staleSession
     }
     thread.observe(post, deleted: deleted, live: false)
+    search.observe(post, deleted: deleted)
     let encoded = String(decoding: try JSONEncoder().encode(post), as: UTF8.self)
     let bytes = try JSONSerialization.data(withJSONObject: [
       "event": deleted ? "post_deleted" : "post_edited", "data": ["post": encoded],
@@ -809,6 +961,8 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     if ["user_removed", "leave_team", "delete_team", "channel_deleted"].contains(event.event ?? "")
     {
       synchronization.setChannels([])
+      search.clearSearch()
+      search.closeContext()
       thread.close()
       // Throw first to cancel and join concurrent REST work. Purge afterwards in the run loop,
       // preventing an in-flight membership response from repopulating revoked cache content.
@@ -816,27 +970,4 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     }
   }
 
-  private func recoverReactions(
-    _ page: ChannelPosts, client: MattermostAPIClient, token: SessionToken
-  ) async throws -> [MattermostReaction] {
-    // Mattermost 11.7/11.9 omit has_reactions when false. Fetch only flagged posts.
-    let ids = page.posts.values.filter { $0.deleteAt == 0 && $0.hasReactions == true }.map(\.id)
-    return try await withThrowingTaskGroup(of: [MattermostReaction].self) { group in
-      var iterator = ids.makeIterator()
-      for _ in 0..<min(4, ids.count) {
-        if let id = iterator.next() {
-          group.addTask { try await client.postReactions(postID: id, token: token) }
-        }
-      }
-      var reactions: [MattermostReaction] = []
-      while let batch = try await group.next() {
-        reactions.append(contentsOf: batch)
-        guard reactions.count <= 2_000 else { throw WebSocketFailure.capacityExceeded }
-        if let id = iterator.next() {
-          group.addTask { try await client.postReactions(postID: id, token: token) }
-        }
-      }
-      return reactions
-    }
-  }
 }

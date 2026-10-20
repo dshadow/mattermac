@@ -16,6 +16,8 @@ import Observation
   private var outgoingRevision: UInt64 = 0
   private var paused = true
   private var generation = UUID()
+  private var pendingDrafts: [UUID: OutgoingMessage] = [:]
+  private var draftWrite: Task<Bool, Never>?
 
   public init(root: URL? = nil, preferences: UserDefaults = .standard) {
     self.root =
@@ -42,6 +44,12 @@ import Observation
     let current = generation
     paused = true
     unsent = true
+    _ = await draftWrite?.value
+    guard current == generation else { throw AuthenticationError.staleSession }
+    // Switching accounts cannot discard edits that failed to reach disk.
+    guard self.account == account || pendingDrafts.isEmpty else {
+      throw PersistenceError.unavailable
+    }
     if self.account != account || cache == nil || outgoing == nil {
       try await cache?.persistence.close()
       try await outgoing?.persistence.close()
@@ -68,8 +76,16 @@ import Observation
       }
     }
     guard current == generation else { throw AuthenticationError.staleSession }
+    if let outgoing {
+      for record in Array(pendingDrafts.values) {
+        try await Self.persistDraft(record, writer: outgoing)
+        guard current == generation else { throw AuthenticationError.staleSession }
+        if pendingDrafts[record.id] == record { pendingDrafts[record.id] = nil }
+      }
+    }
+    guard pendingDrafts.isEmpty else { throw PersistenceError.unavailable }
     unsent = try await outgoing?.hasUnsentContent() ?? true
-    // No writes replay here. The composer reconciles uncertain outcomes when a channel opens.
+    // Only draft saves replay here. Network submissions never replay during activation.
     try await cache?.evict(retentionDays: retentionDays)
     guard current == generation else { throw AuthenticationError.staleSession }
     paused = false
@@ -85,11 +101,42 @@ import Observation
 
   /// Capture the original account handle before yielding. Session expiry may pause new work,
   /// but a draft edit already accepted by the UI must finish saving to its original store.
-  func draftWriter() throws -> OutgoingRepository {
-    guard !paused, let outgoing else { throw PersistenceError.closed }
+  func enqueueDraft(_ record: OutgoingMessage) -> Task<Bool, Never> {
     unsent = true
     outgoingRevision &+= 1
-    return outgoing
+    pendingDrafts[record.id] = record
+    let writer = paused ? nil : outgoing
+    let previous = draftWrite
+    let current = generation
+    let task = Task { [self] in
+      _ = await previous?.value
+      do {
+        guard let writer else { throw PersistenceError.closed }
+        try await Self.persistDraft(record, writer: writer)
+        if pendingDrafts[record.id] == record { pendingDrafts[record.id] = nil }
+        if current == generation, record.message.isEmpty, (record.fileIDs ?? []).isEmpty {
+          await refreshOutgoingStatus()
+        }
+        return true
+      } catch { return false }
+    }
+    draftWrite = task
+    return task
+  }
+
+  private static func persistDraft(_ record: OutgoingMessage, writer: OutgoingRepository)
+    async throws
+  {
+    if record.message.isEmpty && (record.fileIDs ?? []).isEmpty {
+      try await writer.remove(id: record.id)
+    } else {
+      try await writer.save(record)
+    }
+  }
+
+  func flushDrafts() async -> Bool {
+    _ = await draftWrite?.value
+    return pendingDrafts.isEmpty
   }
 
   func refreshOutgoingStatus() async {
@@ -98,7 +145,7 @@ import Observation
     let revision = outgoingRevision
     let remaining = (try? await outgoing.hasUnsentContent()) ?? true
     guard current == generation, revision == outgoingRevision else { return }
-    unsent = remaining
+    unsent = remaining || !pendingDrafts.isEmpty
   }
 
   public func outgoingMessages() async throws -> [OutgoingMessage] {
@@ -121,12 +168,13 @@ import Observation
     try await outgoing.remove(id: id)
     let remaining = try await outgoing.hasUnsentContent()
     guard current == generation else { throw AuthenticationError.staleSession }
-    if revision == outgoingRevision { unsent = remaining }
+    if revision == outgoingRevision { unsent = remaining || !pendingDrafts.isEmpty }
   }
 
   public func clear(for account: SessionAccount) async throws {
     pause(for: account)
     if self.account == account {
+      _ = await draftWrite?.value
       try await files?.close()
       try await cache?.persistence.close(removeFiles: true)
       try await outgoing?.persistence.close(removeFiles: true)
@@ -135,6 +183,8 @@ import Observation
       outgoing = nil
       self.account = nil
       unsent = false
+      pendingDrafts = [:]
+      draftWrite = nil
     }
     let directory = PersistenceController.accountDirectory(root: root, account: account)
     try await Task.detached {

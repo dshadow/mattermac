@@ -116,7 +116,10 @@ struct ThreadView: View {
   private func row(_ post: MattermostPost) -> some View {
     MessageRowView(
       post: post, grouped: false, author: realtime.authors[post.userID],
-      avatar: realtime.avatars[post.userID], reactions: [], emoji: realtime.messageEmoji
+      avatar: realtime.avatars[post.userID],
+      reactions: thread.reactions.filter { $0.postID == post.id }, emoji: realtime.messageEmoji,
+      reactionSession: realtime.reactions, reactionsEnabled: realtime.state == .connected,
+      attachments: thread.composition.attachments
     )
     .contextMenu {
       Button("Copy message") {

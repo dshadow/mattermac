@@ -1,9 +1,9 @@
 import AppKit
-import MattermacCore
 import SwiftUI
 import Testing
 
 @testable import Mattermac
+@testable import MattermacCore
 
 private let formattingFixture = """
   # Native message formatting
@@ -113,6 +113,79 @@ private let formattingFixture = """
     }
   }
   return false
+}
+
+@Test @MainActor func nativeReactionsRenderCountsOwnStateCustomEmojiAndPicker() async throws {
+  let bitmap = try #require(
+    NSBitmapImageRep(
+      bitmapDataPlanes: nil, pixelsWide: 18, pixelsHigh: 18, bitsPerSample: 8,
+      samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+      bytesPerRow: 0, bitsPerPixel: 0))
+  for x in 0..<18 {
+    for y in 0..<18 {
+      bitmap.setColor(NSColor(deviceRed: 0.1, green: 0.7, blue: 0.6, alpha: 1), atX: x, y: y)
+    }
+  }
+  let data = try #require(bitmap.representation(using: .png, properties: [:]))
+  let client = try MattermostAPIClient(
+    server: MattermostServer("https://example.com"),
+    transport: FormattingEmojiHTTP(image: data), log: { _ in })
+  let emoji = MessageEmojiStore()
+  emoji.start(client: client, token: try SessionToken("synthetic"))
+  await emoji.load(["fixture_custom"])
+  let session = ReactionSession()
+  session.start(
+    client: client,
+    credential: SessionCredential(
+      server: try MattermostServer("https://example.com"),
+      userID: "me", token: try SessionToken("synthetic")),
+    publish: { _, _, _ in }, expire: {})
+  defer {
+    session.stop()
+    emoji.stop()
+  }
+  let post = MattermostPost(
+    id: "post", userID: "peer", channelID: "channel", rootID: "", message: "Native reactions",
+    createAt: 1, updateAt: 1, deleteAt: 0, hasReactions: true)
+  let reactions: Set<MattermostReaction> = [
+    MattermostReaction(userID: "me", postID: "post", emojiName: "+1"),
+    MattermostReaction(userID: "peer", postID: "post", emojiName: "+1"),
+    MattermostReaction(userID: "peer", postID: "post", emojiName: "heart"),
+    MattermostReaction(userID: "me", postID: "post", emojiName: "fixture_custom"),
+  ]
+  let window = NSWindow(
+    contentRect: NSRect(x: 0, y: 0, width: 360, height: 560),
+    styleMask: [.titled], backing: .buffered, defer: false)
+  window.isReleasedWhenClosed = false
+  defer { window.close() }
+  for dark in [false, true] {
+    let host = NSHostingView(
+      rootView:
+        VStack(alignment: .leading, spacing: 16) {
+          MessageRowView(
+            post: post, grouped: false, author: nil, avatar: nil,
+            reactions: reactions, emoji: emoji, reactionSession: session, reactionsEnabled: true)
+          Divider()
+          ReactionPickerView(session: session, emoji: emoji, select: { _ in })
+        }
+        .padding(12).frame(width: 360)
+        .background(dark ? Color.black : Color.white)
+        .environment(\.colorScheme, dark ? .dark : .light))
+    host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    window.contentView = host
+    window.orderFront(nil)
+    try await Task.sleep(for: .milliseconds(200))
+    host.layoutSubtreeIfNeeded()
+    let result = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+    host.cacheDisplay(in: host.bounds, to: result)
+    #expect(containsFixtureEmoji(result))
+    if ProcessInfo.processInfo.environment["MATTERMAC_REACTIONS_SNAPSHOT"] == "1" {
+      let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .deletingLastPathComponent()
+      try result.representation(using: .png, properties: [:])?.write(
+        to: root.appending(path: "tmp/phase13/reactions-\(dark ? "dark" : "light").png"))
+    }
+  }
 }
 
 private struct FormattingEmojiHTTP: HTTPTransport {

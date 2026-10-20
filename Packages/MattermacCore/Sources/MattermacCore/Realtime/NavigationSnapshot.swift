@@ -53,7 +53,9 @@ public struct NavigationSnapshot: Sendable, Equatable {
       let peer =
         channel.name.components(separatedBy: "__").first { $0 != currentUserID }
         ?? currentUserID
-      if let user = users[peer] { return "@" + user.username }
+      if let user = users[peer] {
+        return (user.deleteAt ?? 0) > 0 ? "Deactivated user" : "@" + user.username
+      }
       return channel.displayName.isEmpty ? "Direct message" : channel.displayName
     }
     return channel.displayName.isEmpty ? channel.name : channel.displayName

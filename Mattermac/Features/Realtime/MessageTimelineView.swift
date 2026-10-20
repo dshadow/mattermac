@@ -5,10 +5,11 @@ struct MessageTimelineView: View {
   let realtime: RealtimeSession
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.controlActiveState) private var controlActiveState
-  @State private var anchor: String?
+  @State private var anchor = ScrollPosition(idType: String.self)
   @State private var nearBottom = true
   @State private var unseen = 0
   @State private var initialized = false
+  @State private var awaitingInitialRecovery = true
   @State private var scrolling = false
   @State private var readerID = UUID()
   @State private var deleting: MattermostPost?
@@ -40,8 +41,11 @@ struct MessageTimelineView: View {
                 if realtime.isLoadingHistory {
                   ProgressView("Loading older messages…").controlSize(.small)
                 } else if realtime.hasOlderMessages {
-                  Button("Load older messages") { realtime.loadOlderMessages() }
-                    .disabled(realtime.state != .connected)
+                  Button("Load older messages") {
+                    awaitingInitialRecovery = false
+                    realtime.loadOlderMessages()
+                  }
+                  .disabled(realtime.state != .connected)
                 } else {
                   Text("Beginning of conversation").foregroundStyle(.secondary)
                 }
@@ -56,7 +60,9 @@ struct MessageTimelineView: View {
                   post, after: index > 0 ? posts[index - 1] : nil),
                 author: realtime.authors[post.userID], avatar: realtime.avatars[post.userID],
                 reactions: realtime.synchronization.reactions.filter { $0.postID == post.id },
-                emoji: realtime.messageEmoji
+                emoji: realtime.messageEmoji, reactionSession: realtime.reactions,
+                reactionsEnabled: realtime.state == .connected,
+                attachments: realtime.composition.attachments
               )
               .id(post.id)
               .contextMenu {
@@ -103,10 +109,13 @@ struct MessageTimelineView: View {
           }
           .scrollTargetLayout()
         }
-        .scrollPosition(id: $anchor, anchor: .top)
+        .scrollPosition($anchor, anchor: .top)
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .defaultScrollAnchor(.top, for: .sizeChanges)
-        .onScrollPhaseChange { _, phase in scrolling = phase != .idle }
+        .onScrollPhaseChange { _, phase in
+          scrolling = phase != .idle
+          if phase == .interacting { awaitingInitialRecovery = false }
+        }
         .onScrollGeometryChange(for: Bool.self) { geometry in
           geometry.contentSize.height - geometry.visibleRect.maxY < 100
         } action: { _, value in
@@ -123,9 +132,19 @@ struct MessageTimelineView: View {
         .onChange(of: posts.last?.id, initial: true) { _, _ in
           if !initialized, !posts.isEmpty {
             initialized = true
-            proxy.scrollTo("timeline-bottom", anchor: .bottom)
+            // Keep the target pending until SwiftUI lays out asynchronously loaded posts.
+            anchor.scrollTo(edge: .bottom)
           } else if nearBottom, !realtime.synchronization.isBrowsingHistory {
             proxy.scrollTo("timeline-bottom", anchor: .bottom)
+          }
+        }
+        .onChange(of: realtime.state == .connected, initial: true) { _, connected in
+          guard connected, awaitingInitialRecovery else { return }
+          awaitingInitialRecovery = false
+          // Cached posts can fit before recovery expands the timeline. That layout change
+          // must not turn the initial first-visible post into a permanent reading anchor.
+          if !posts.isEmpty, !realtime.synchronization.isBrowsingHistory {
+            anchor.scrollTo(edge: .bottom)
           }
         }
         .onChange(of: realtime.synchronization.arrivalRevision) { _, _ in
@@ -173,6 +192,12 @@ struct MessageTimelineView: View {
       }
     }
     .accessibilityLabel("Channel message history")
+    .onChange(of: scenePhase == .active && controlActiveState == .key && nearBottom, initial: true)
+    {
+      _, visible in
+      realtime.notifications.setVisibleChannel(
+        visible ? realtime.synchronization.selectedChannelID : nil, reader: readerID)
+    }
     .task(id: visibleRead) {
       if let receipt = visibleRead { await realtime.acknowledgeRead(receipt) }
     }
@@ -199,7 +224,10 @@ struct MessageTimelineView: View {
     } message: {
       Text("This removes the message from the conversation.")
     }
-    .onDisappear { realtime.synchronization.followLatest(true, reader: readerID) }
+    .onDisappear {
+      realtime.synchronization.followLatest(true, reader: readerID)
+      realtime.notifications.setVisibleChannel(nil, reader: readerID)
+    }
   }
 
   private func replyCount(_ post: MattermostPost) -> Int {

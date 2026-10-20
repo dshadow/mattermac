@@ -2,7 +2,7 @@ import Foundation
 
 /// No mutable account state: each authenticated operation receives its own session token.
 public struct MattermostAPIClient: Sendable {
-  private let server: MattermostServer
+  let server: MattermostServer
   private let transport: any HTTPTransport
   private let requestTimeout: TimeInterval
   private let retryPolicy: APIRetryPolicy
@@ -48,11 +48,23 @@ public struct MattermostAPIClient: Sendable {
   }
 
   public func currentUser(token: SessionToken) async throws -> MattermostUser {
-    try decode(await send(.currentUser, path: ["users", "me"], token: token))
+    let user: MattermostUser = try decode(
+      await send(.currentUser, path: ["users", "me"], token: token))
+    guard !user.id.isEmpty else { throw APIError.invalidResponse }
+    guard (user.deleteAt ?? 0) == 0 else { throw APIError.unauthorized }
+    return user
   }
 
   public func teams(token: SessionToken) async throws -> [MattermostTeam] {
     try decode(await send(.teams, path: ["users", "me", "teams"], token: token))
+  }
+
+  public func teamIcon(teamID: String, token: SessionToken) async throws -> Data {
+    let response = try await send(.teamIcon, path: ["teams", teamID, "image"], token: token)
+    guard response.data.count <= 262_144,
+      response.response.mimeType?.lowercased() == "image/png"
+    else { throw APIError.decodingFailed }
+    return response.data
   }
 
   /// This membership endpoint returns all joined channels for the team, including DMs/groups.
@@ -171,7 +183,31 @@ public struct MattermostAPIClient: Sendable {
   {
     let reactions: [MattermostReaction]? = try decode(
       await send(.postReactions, path: ["posts", postID, "reactions"], token: token))
+    guard (reactions?.count ?? 0) <= 2_000,
+      reactions?.allSatisfy({ $0.postID == postID }) ?? true
+    else { throw APIError.decodingFailed }
     return reactions ?? []
+  }
+
+  public func addReaction(_ reaction: MattermostReaction, token: SessionToken) async throws {
+    _ = try await send(.addReaction, path: ["reactions"], token: token, body: encode(reaction))
+  }
+
+  public func removeReaction(_ reaction: MattermostReaction, token: SessionToken) async throws {
+    _ = try await send(
+      .removeReaction,
+      path: ["users", reaction.userID, "posts", reaction.postID, "reactions", reaction.emojiName],
+      token: token)
+  }
+
+  public func searchEmoji(term: String, token: SessionToken) async throws -> [MattermostEmoji] {
+    guard !term.isEmpty, term.utf8.count <= 64 else { throw APIError.invalidConfiguration }
+    let values: [MattermostEmoji]? = try decode(
+      await send(
+        .searchEmoji, path: ["emoji", "search"], token: token,
+        body: encode(["term": term])))
+    guard (values?.count ?? 0) <= 200 else { throw APIError.decodingFailed }
+    return values ?? []
   }
 
   public func channelMemberships(teamID: String, token: SessionToken) async throws
@@ -256,34 +292,37 @@ public struct MattermostAPIClient: Sendable {
     do { return try JSONEncoder().encode(body) } catch { throw APIError.encodingFailed }
   }
 
-  private func decode<Value: Decodable>(_ response: HTTPResponse) throws -> Value {
+  func decode<Value: Decodable>(_ response: HTTPResponse) throws -> Value {
     try Task.checkCancellation()
     do { return try JSONDecoder().decode(Value.self, from: response.data) } catch {
       throw APIError.decodingFailed
     }
   }
 
-  private func send(
+  func send(
     _ operation: APIOperation, path: [String], query: [URLQueryItem] = [],
     token: SessionToken? = nil, body: Data? = nil
   ) async throws -> HTTPResponse {
     let isRead = ![
       APIOperation.login, .logout, .createPost, .editPost, .deletePost,
       .createDirectChannel, .createGroupChannel,
-      .viewChannel,
+      .viewChannel, .addReaction, .removeReaction,
     ].contains(
       operation)
     var request = URLRequest(
       url: try server.url(path: path, query: query),
       cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: requestTimeout)
     request.httpMethod =
-      isRead && ![.usersByIDs, .searchUsers, .userStatuses, .emojisByNames].contains(operation)
+      isRead
+        && ![.usersByIDs, .searchUsers, .userStatuses, .emojisByNames, .searchEmoji, .searchPosts]
+          .contains(
+            operation)
       ? "GET" : "POST"
     if operation == .editPost { request.httpMethod = "PUT" }
-    if operation == .deletePost { request.httpMethod = "DELETE" }
+    if operation == .deletePost || operation == .removeReaction { request.httpMethod = "DELETE" }
     request.httpShouldHandleCookies = false
     request.setValue(
-      operation == .avatar
+      operation == .avatar || operation == .teamIcon
         ? "image/png"
         : operation == .emojiImage
           ? "image/png,image/gif,image/jpeg,image/webp" : "application/json",

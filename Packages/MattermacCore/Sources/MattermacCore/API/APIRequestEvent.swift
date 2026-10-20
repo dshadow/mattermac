@@ -1,10 +1,13 @@
 import OSLog
 
 public enum APIOperation: String, Sendable {
+  case searchPosts, getPost, getChannel
+  case fileInfo, fileConfiguration
   case login, logout, currentUser, teams, channels, channelPosts, createPost, postReactions
-  case channelMemberships, usersByIDs, avatar, viewChannel
+  case channelMemberships, usersByIDs, avatar, teamIcon, viewChannel
   case editPost, deletePost, clientConfiguration, threadPosts
   case emojisByNames, emojiImage
+  case addReaction, removeReaction, searchEmoji
   case allChannels, channelMember, searchUsers, createDirectChannel, createGroupChannel,
     userStatuses
 }

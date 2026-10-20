@@ -1,3 +1,4 @@
+import AppKit
 import MattermacCore
 import SwiftUI
 
@@ -6,6 +7,7 @@ struct MattermacApp: App {
   @NSApplicationDelegateAdaptor(RealtimeLifecycle.self) private var lifecycle
   @State private var session: AuthenticationSession
   @State private var persistence: AccountPersistence
+  @Environment(\.openWindow) private var openWindow
 
   init() {
     #if DEBUG
@@ -30,17 +32,33 @@ struct MattermacApp: App {
   }
 
   var body: some Scene {
-    WindowGroup("Mattermac", id: "main") {
+    Window("Mattermac", id: "main") {
       AuthenticationView(session: session)
         .frame(minWidth: 760, minHeight: 420)
         .onAppear {
           lifecycle.start(session.realtime)
+          lifecycle.notifications.openWindow = { openWindow(id: "main") }
           AppLogger.lifecycle.info("Main window appeared")
+        }
+        .task(id: session.realtime?.notifications.accountID) {
+          if session.realtime?.notifications.accountID != nil {
+            await lifecycle.notifications.requestPermission()
+          }
         }
     }
     .defaultSize(width: 960, height: 640)
+    .defaultLaunchBehavior(.presented)
     .commands {
       WorkspaceCommands()
+      CommandGroup(replacing: .appInfo) {
+        Button("About Mattermac") {
+          NSApp.orderFrontStandardAboutPanel(options: [
+            .credits: NSAttributedString(
+              string: "Independent, open-source Mattermost client.\nReleased under the MIT License."
+            )
+          ])
+        }
+      }
       CommandGroup(after: .appInfo) {
         Button("Check Session") { Task { await session.verify() } }
           .disabled(session.phase != .authenticated || session.isBusy)
@@ -49,7 +67,8 @@ struct MattermacApp: App {
     Settings {
       CacheSettingsView(
         persistence: persistence,
-        activeChannelID: session.realtime?.synchronization.selectedChannelID)
+        activeChannelID: session.realtime?.synchronization.selectedChannelID,
+        notifications: lifecycle.notifications)
     }
   }
 }

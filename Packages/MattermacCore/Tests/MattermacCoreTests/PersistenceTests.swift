@@ -149,6 +149,28 @@ private func cacheAt(_ url: URL, version: Int = 2) async throws -> CacheReposito
   try await cache.persistence.close(removeFiles: true)
 }
 
+@Test func failedContextSavePreservesLastCommitAcrossReopen() async throws {
+  let directory = storageDirectory()
+  let store = PersistenceController(directory: directory, durable: true)
+  try await store.open()
+  let original = OutgoingMessage(channelID: "channel", message: "last durable draft")
+  try await OutgoingRepository(store).save(original)
+  // Force a real context.save() validation failure after modifying an existing draft.
+  // The same rollback path handles SQLite I/O and disk-full failures.
+  await #expect(throws: PersistenceError.self) {
+    try await store.transaction { context, _ in
+      let object = try #require(try Records.find(context, "outgoing", original.id.uuidString))
+      object.setValue(Data("uncommitted".utf8), forKey: "payload")
+      object.setValue(nil, forKey: "kind")
+    }
+  }
+  try await store.close()
+  let reopened = PersistenceController(directory: directory, durable: true)
+  try await reopened.open()
+  #expect(try await OutgoingRepository(reopened).messages() == [original])
+  try await reopened.close(removeFiles: true)
+}
+
 @Test func lightweightMigrationPreservesCacheAndDurableOutgoing() async throws {
   let directory = storageDirectory()
   let old = try await cacheAt(directory.appendingPathComponent("Cache"), version: 1)

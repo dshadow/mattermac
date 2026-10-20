@@ -4,6 +4,7 @@ import Network
 
 /// App-wide hooks, independent of window count and scene activation.
 @MainActor final class RealtimeLifecycle: NSObject, NSApplicationDelegate {
+  let notifications = NativeNotifications()
   private var realtime: RealtimeSession?
   private var monitor: NWPathMonitor?
   private var observers: [NSObjectProtocol] = []
@@ -11,6 +12,7 @@ import Network
   func start(_ realtime: RealtimeSession?) {
     guard monitor == nil, let realtime else { return }
     self.realtime = realtime
+    notifications.attach(realtime)
     let center = NSWorkspace.shared.notificationCenter
     observers.append(
       center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) {
@@ -41,6 +43,11 @@ import Network
     observers = []
   }
 
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+    // Keep receiving notifications until explicit Quit, including with a single Window scene.
+    false
+  }
+
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     guard let realtime else { return .terminateNow }
     Task { @MainActor in
@@ -51,7 +58,8 @@ import Network
       } else {
         let alert = NSAlert()
         alert.messageText = "Draft could not be saved"
-        alert.informativeText = "Keep Mattermac open and retry saving your draft before quitting."
+        alert.informativeText =
+          "Keep Mattermac open, free disk space, and retry saving. If your session expired, sign in to the same account to recover the draft."
         alert.addButton(withTitle: "Keep Open")
         alert.runModal()
         sender.reply(toApplicationShouldTerminate: false)

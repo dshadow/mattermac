@@ -54,12 +54,16 @@ public struct MattermostUser: Codable, Sendable, Equatable, Identifiable {
   public let firstName: String?
   public let lastName: String?
   public let mfaActive: Bool?
+  public var notifyProps: [String: String]? = nil
+  public var deleteAt: Int64? = nil
 
   enum CodingKeys: String, CodingKey {
     case id, username
     case firstName = "first_name"
     case lastName = "last_name"
     case mfaActive = "mfa_active"
+    case notifyProps = "notify_props"
+    case deleteAt = "delete_at"
   }
 }
 
@@ -109,6 +113,7 @@ public struct MattermostPost: Codable, Sendable, Equatable, Identifiable {
   public var props: PostCorrelation? = nil
   public var pendingPostID: String? = nil
   public var replyCount: Int? = nil
+  public var fileIDs: [String]? = nil
 
   public var threadID: String { rootID.isEmpty ? id : rootID }
 
@@ -137,6 +142,7 @@ public struct MattermostPost: Codable, Sendable, Equatable, Identifiable {
     case props
     case pendingPostID = "pending_post_id"
     case replyCount = "reply_count"
+    case fileIDs = "file_ids"
     case editAt = "edit_at"
     case userID = "user_id"
     case channelID = "channel_id"
@@ -152,19 +158,41 @@ public struct ChannelPosts: Decodable, Sendable, Equatable {
   public let order: [String]
   public let posts: [String: MattermostPost]
 
+  init(order: [String], posts: [String: MattermostPost]) {
+    self.order = order
+    self.posts = posts
+  }
+
+  enum CodingKeys: String, CodingKey { case order, posts }
+
+  public init(from decoder: any Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    order = try container.decode([String].self, forKey: .order)
+    posts = try container.decode([String: MattermostPost].self, forKey: .posts)
+    // Downstream windows index by post.id. Reject inconsistent dictionaries before
+    // they can reach Dictionary(uniqueKeysWithValues:) or identify duplicate UI rows.
+    guard posts.allSatisfy({ !$0.key.isEmpty && $0.key == $0.value.id }),
+      Set(order).count == order.count
+    else { throw APIError.decodingFailed }
+  }
+
   /// Dictionary iteration does not preserve the server's timeline order.
   public var orderedPosts: [MattermostPost] { order.compactMap { posts[$0] } }
 }
 
 public struct CreatePost: Encodable, Sendable {
+  public let fileIDs: [String]?
   public let channelID: String
   public let message: String
   public let rootID: String?
   public let props: PostCorrelation?
   public let pendingPostID: String?
 
-  public init(channelID: String, message: String, rootID: String? = nil, correlationID: UUID? = nil)
-  {
+  public init(
+    channelID: String, message: String, rootID: String? = nil, correlationID: UUID? = nil,
+    fileIDs: [String]? = nil
+  ) {
+    self.fileIDs = fileIDs
     self.channelID = channelID
     self.message = message
     self.rootID = rootID
@@ -174,6 +202,7 @@ public struct CreatePost: Encodable, Sendable {
 
   enum CodingKeys: String, CodingKey {
     case message
+    case fileIDs = "file_ids"
     case props
     case pendingPostID = "pending_post_id"
     case channelID = "channel_id"

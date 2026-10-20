@@ -164,7 +164,9 @@ public struct MattermostReaction: Codable, Sendable, Hashable {
   }
 
   /// Older-page imports retain concurrent edits/deletions and evict from the newest edge.
-  @discardableResult func prepend(_ page: ChannelPosts, ticket: ImportTicket) -> Bool {
+  @discardableResult func prepend(
+    _ page: ChannelPosts, reactions baseline: [MattermostReaction] = [], ticket: ImportTicket
+  ) -> Bool {
     guard ticket.generation == generation, ticket.window == windowGeneration,
       ticket.channelID == selectedChannelID
     else { return false }
@@ -180,6 +182,16 @@ public struct MattermostReaction: Codable, Sendable, Hashable {
       if let previous = values[post.id], previous.updateAt >= post.updateAt { continue }
       values[post.id] = post
       rememberNotification(post.id)
+    }
+    let incomingIDs = Set(page.posts.keys)
+    reactions = reactions.filter { !incomingIDs.contains($0.postID) }
+    reactions.formUnion(baseline)
+    for (reaction, counter) in reactionMutations where counter > ticket.mutation {
+      if reactionChanges[reaction] == true {
+        reactions.insert(reaction)
+      } else {
+        reactions.remove(reaction)
+      }
     }
     publish()
     return true
@@ -248,14 +260,14 @@ public struct MattermostReaction: Codable, Sendable, Hashable {
       }
     case "reaction_added", "reaction_removed":
       let reaction = try event.embedded(event.data?.reaction, as: MattermostReaction.self)
-      if values[reaction.postID] != nil {
+      do {
         guard reactionChanges.count < 2_000 || reactionChanges[reaction] != nil else {
           throw WebSocketFailure.capacityExceeded
         }
         reactionChanges[reaction] = name == "reaction_added"
         mutationCounter &+= 1
         reactionMutations[reaction] = mutationCounter
-        if name == "reaction_added" {
+        if name == "reaction_added", values[reaction.postID] != nil {
           reactions.insert(reaction)
         } else {
           reactions.remove(reaction)
@@ -291,8 +303,8 @@ public struct MattermostReaction: Codable, Sendable, Hashable {
     let sorted = values.values.sorted { ($0.createAt, $0.id) < ($1.createAt, $1.id) }
     posts = isBrowsingHistory ? Array(sorted.prefix(400)) : Array(sorted.suffix(200))
     values = Dictionary(uniqueKeysWithValues: posts.map { ($0.id, $0) })
-    reactionChanges = reactionChanges.filter { values[$0.key.postID] != nil }
-    reactionMutations = reactionMutations.filter { values[$0.key.postID] != nil }
+    // Keep bounded event overlays for incoming history not visible yet. Capacity overflow
+    // forces a fresh window, rather than allowing a delayed page to undo a live event.
     reactions = reactions.filter { values[$0.postID] != nil }
   }
 }

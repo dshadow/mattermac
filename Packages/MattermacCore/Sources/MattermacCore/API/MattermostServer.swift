@@ -38,6 +38,7 @@ public struct MattermostServer: Sendable {
     !value.isEmpty
       && value.utf8.allSatisfy {
         (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0)
+          || [43, 45, 95].contains($0)
       }
   }
 }

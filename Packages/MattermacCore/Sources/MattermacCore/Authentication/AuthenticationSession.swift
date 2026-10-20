@@ -71,12 +71,16 @@ public enum AuthenticationError: Error { case sessionUnavailable, staleSession }
       phase = .verificationRequired
       let client = try makeClient(server(serverAddress))
       let verified = try await client.currentUser(token: credential.token)
-      guard verified.id == credential.userID else { throw AuthenticationError.staleSession }
+      guard verified.id == credential.userID, (verified.deleteAt ?? 0) == 0 else {
+        throw APIError.unauthorized
+      }
       try await activate(verified)
     } catch {
       if credential == nil { phase = .verificationRequired }
       if error as? APIError == .unauthorized {
         expire()
+      } else if error is PersistenceError || error is APIError {
+        message = Self.loginMessage(error)
       } else {
         message = "Could not verify your saved session. Retry, or sign out to remove it."
       }
@@ -103,6 +107,7 @@ public enum AuthenticationError: Error { case sessionUnavailable, staleSession }
           mfaCode: mfaCode.isEmpty ? nil : mfaCode))
       issued = result
       guard !result.user.id.isEmpty else { throw APIError.invalidResponse }
+      guard (result.user.deleteAt ?? 0) == 0 else { throw APIError.unauthorized }
       if let credential, credential.userID != result.user.id {
         throw AuthenticationError.staleSession
       }
@@ -158,7 +163,7 @@ public enum AuthenticationError: Error { case sessionUnavailable, staleSession }
     do {
       let verified = try await perform { try await $0.currentUser(token: $1) }
       message = nil
-      if verified.id != credential?.userID { expire() }
+      if verified.id != credential?.userID || (verified.deleteAt ?? 0) > 0 { expire() }
     } catch {
       if current == generation, phase == .authenticated {
         message = "Session check unavailable. Try again when connected."
@@ -224,12 +229,13 @@ public enum AuthenticationError: Error { case sessionUnavailable, staleSession }
       APIError.http(status: 400, retryAfter: _):
       "Sign-in failed. Check your username, password and authentication code if MFA is enabled."
     case APIError.rateLimited: "Too many attempts. Wait before trying again."
-    case APIError.offline, APIError.timedOut, APIError.network:
-      "Could not reach the server. Check your connection and try again."
     case is CredentialStoreError:
       "Could not save the session in Keychain. Unlock your Keychain and try again."
     case is AuthenticationError:
       "Sign in to the original account, or sign out before switching accounts."
+    case is PersistenceError:
+      "Local drafts or pending messages could not be opened or saved. Free disk space and retry. Your outgoing store has been preserved."
+    case let error as APIError: error.recoveryMessage
     default: "Sign-in could not finish. Check the server address and try again."
     }
   }

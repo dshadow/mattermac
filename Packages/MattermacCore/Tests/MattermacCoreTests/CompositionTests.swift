@@ -8,6 +8,8 @@ private actor CompositionTransport: HTTPTransport {
   var mode: Mode = .success
   var posts: [String: MattermostPost] = [:]
   var requests: [URLRequest] = []
+  var configurationFailure: APIError?
+  func failConfiguration(_ error: APIError) { configurationFailure = error }
   func setMode(_ value: Mode) { mode = value }
   func seed(_ post: MattermostPost) { posts[post.id] = post }
 
@@ -17,6 +19,7 @@ private actor CompositionTransport: HTTPTransport {
     var status = 200
     let data: Data
     if path.hasSuffix("/config/client") {
+      if let configurationFailure { throw configurationFailure }
       data = Data(#"{"MaxPostSize":"20"}"#.utf8)
     } else if request.httpMethod == "POST", path.hasSuffix("/posts") {
       if mode == .timeoutBefore { throw URLError(.timedOut) }
@@ -141,6 +144,57 @@ private actor CompositionTransport: HTTPTransport {
   try await f.storage.clear(for: f.account)
 }
 
+@Test @MainActor func optionalConfigurationCannotSwallowSessionExpiration() async throws {
+  let f = try await CompositionFixture()
+  f.composer.updateText("saved draft")
+  #expect(await f.composer.flushDraft())
+  f.composer.stop()
+  var expired = false
+  f.composer.start(
+    client: f.api, credential: f.credential, publish: { _, _ in }, expire: { expired = true })
+  await f.transport.failConfiguration(.unauthorized)
+  await f.composer.selectChannel("channel")
+  #expect(expired)
+  #expect(try await f.storage.outgoingMessages().first?.message == "saved draft")
+  try await f.storage.clear(for: f.account)
+}
+
+@Test @MainActor func failedDraftSurvivesSessionResetAndRetriesBeforeActivation() async throws {
+  let f = try await CompositionFixture()
+  f.composer.updateText("older saved draft")
+  #expect(await f.composer.flushDraft())
+  f.storage.pause(for: f.account)
+  f.composer.updateText("latest unsaved edit")
+  #expect(!(await f.composer.flushDraft()))
+  #expect(f.composer.notice?.contains("not saved") == true)
+  f.composer.stop()
+  #expect(!(await f.composer.flushDraft()))
+  let other = SessionAccount(serverAddress: f.account.serverAddress, userID: "other")
+  await #expect(throws: PersistenceError.self) { try await f.storage.reconcile(for: other) }
+  try await f.storage.reconcile(for: f.account)
+  #expect(await f.composer.flushDraft())
+  f.composer.start(client: f.api, credential: f.credential, publish: { _, _ in }, expire: {})
+  await f.composer.selectChannel("channel")
+  #expect(f.composer.text == "latest unsaved edit")
+  #expect(await f.transport.requests.filter { $0.httpMethod == "POST" }.isEmpty)
+  try await f.storage.clear(for: f.account)
+}
+
+@Test @MainActor func failedDraftDeletionDoesNotResurrectOldTextAfterRecovery() async throws {
+  let f = try await CompositionFixture()
+  f.composer.updateText("remove me")
+  #expect(await f.composer.flushDraft())
+  f.storage.pause(for: f.account)
+  f.composer.updateText("intermediate edit")
+  f.composer.updateText("")
+  #expect(!(await f.composer.flushDraft()))
+  f.composer.stop()
+  try await f.storage.reconcile(for: f.account)
+  #expect(try await f.storage.outgoingMessages().isEmpty)
+  #expect(!f.storage.hasUnsentContent(for: f.account))
+  try await f.storage.clear(for: f.account)
+}
+
 @Test @MainActor func confirmedSendsRevealTheirConversationAndFailuresDoNot() async throws {
   let f = try await CompositionFixture()
   #expect(f.composer.lastSentPost == nil)
@@ -238,7 +292,7 @@ func timeoutRecoveryNeverAutomaticallyResubmits(accepted: Bool) async throws {
   await f.composer.send()
   #expect(await f.transport.requests.filter { $0.httpMethod == "POST" }.count == 1)
   f.composer.stop()
-  task.cancel()
+  // Stop itself owns cancellation; the detached UI caller need not cancel its task.
   await task.value
   #expect(f.composer.text.isEmpty)
   let records = try await f.storage.outgoingMessages()

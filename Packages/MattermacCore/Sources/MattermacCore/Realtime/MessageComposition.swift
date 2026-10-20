@@ -16,6 +16,15 @@ import Observation
   public private(set) var editing: MattermostPost?
   /// Latest confirmed outgoing message, used to reveal a send in its conversation.
   public private(set) var lastSentPost: MattermostPost?
+  public let attachments: AttachmentSession
+  public private(set) var fileIDs: [String] = []
+  public private(set) var uploadProgress: Double?
+  public private(set) var uploadNotice: String?
+  private var uploadTask: Task<Void, Never>?
+  private var uploadTicket = UUID()
+  private var clipboardTask: Task<Void, Never>?
+  private var clipboardTicket = UUID()
+  public var isUploading: Bool { uploadTask != nil || clipboardTask != nil }
   private let storage: AccountPersistence?
   private var client: MattermostAPIClient?
   private var token: SessionToken?
@@ -24,10 +33,16 @@ import Observation
   private var draft = OutgoingMessage(channelID: "", message: "")
   private var write: Task<Bool, Never>?
   private var drainingWrite: Task<Bool, Never>?
+  private var submission: Task<MattermostPost, any Error>?
   private var publish: (@MainActor (MattermostPost, Bool) async throws -> Void)?
   private var expire: (@MainActor () -> Void)?
 
-  public init(storage: AccountPersistence?) { self.storage = storage }
+  public init(
+    storage: AccountPersistence?, transfer: any AttachmentTransfer = URLSessionAttachmentTransfer()
+  ) {
+    self.storage = storage
+    attachments = AttachmentSession(storage: storage, transfer: transfer)
+  }
 
   func start(
     client: MattermostAPIClient, credential: SessionCredential,
@@ -40,9 +55,15 @@ import Observation
     userID = credential.userID
     self.publish = publish
     self.expire = expire
+    if let token { attachments.start(client: client, token: token, expire: expire) }
   }
 
   func stop() {
+    submission?.cancel()
+    submission = nil
+    cancelUpload()
+    attachments.stop()
+    fileIDs = []
     generation = UUID()
     selection = UUID()
     client = nil
@@ -64,8 +85,8 @@ import Observation
     write = nil
   }
 
-  public static func validation(_ text: String, maximum: Int?) -> String? {
-    if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+  public static func validation(_ text: String, maximum: Int?, fileIDs: [String] = []) -> String? {
+    if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && fileIDs.isEmpty {
       return "Enter a message."
     }
     // Server counts Unicode code points, not Swift grapheme clusters or UTF-16 units.
@@ -77,6 +98,7 @@ import Observation
 
   public func selectChannel(_ id: String, rootID: String = "") async {
     if channelID == id, self.rootID == rootID, !isLoading { return }
+    cancelUpload()
     let ticket = UUID()
     selection = ticket
     let current = generation
@@ -114,12 +136,22 @@ import Observation
         records.first { $0.state == .draft }
         ?? OutgoingMessage(channelID: id, rootID: rootID, message: "")
       text = draft.message
+      fileIDs = draft.fileIDs ?? []
       editing = nil
       pending = records.filter { $0.state != .draft && $0.state != .sent }
       notice = nil
       isLoading = false
       if let client, let token {
-        let maximum = try? await client.maximumPostSize(token: token)
+        let maximum: Int?
+        do { maximum = try await client.maximumPostSize(token: token) } catch {
+          guard current == generation, ticket == selection else { return }
+          if error as? APIError == .unauthorized {
+            expire?()
+            return
+          }
+          // Optional server configuration must not hide a readable local draft.
+          maximum = nil
+        }
         guard current == generation, ticket == selection else { return }
         maximumLength = maximum
         await reconcile()
@@ -134,61 +166,152 @@ import Observation
   public func updateText(_ value: String) {
     guard !isLoading, !isBusy, let channelID else { return }
     text = value
-    let record = OutgoingMessage(
+    var record = OutgoingMessage(
       id: draft.id, channelID: channelID, rootID: draft.rootID,
       message: value, createdAt: draft.createdAt)
+    record.fileIDs = fileIDs.isEmpty ? nil : fileIDs
     draft = record
-    let previous = write
     let current = generation
     isSaving = true
-    let writer: OutgoingRepository
-    do {
-      guard let storage else { throw PersistenceError.closed }
-      writer = try storage.draftWriter()
-    } catch {
+    guard let storage else {
       isSaving = false
       notice = "Draft is not saved. Keep this window open and retry saving."
       write = Task { false }
       drainingWrite = write
       return
     }
+    let saving = storage.enqueueDraft(record)
     write = Task { [weak self] in
-      _ = await previous?.value
-      do {
-        if value.isEmpty {
-          try await writer.remove(id: record.id)
-        } else {
-          try await writer.save(record)
-        }
+      let saved = await saving.value
+      if saved {
         guard let self else { return true }
-        guard current == generation else { return true }
-        if value.isEmpty { await storage?.refreshOutgoingStatus() }
         guard current == generation else { return true }
         if draft == record {
           isSaving = false
           notice = nil
         }
         return true
-      } catch {
+      } else {
         guard let self else { return false }
         guard current == generation else { return false }
-        isSaving = false
-        notice = "Draft is not saved. Keep this window open and retry saving."
+        if draft == record {
+          isSaving = false
+          notice = "Draft is not saved. Keep this window open and retry saving."
+        }
         return false
       }
     }
     drainingWrite = write
   }
 
-  public func flushDraft() async -> Bool { await drainingWrite?.value ?? true }
+  public func flushDraft() async -> Bool {
+    _ = await drainingWrite?.value
+    if let storage { return await storage.flushDrafts() }
+    return await drainingWrite?.value ?? true
+  }
+
+  public func cancelUpload() {
+    uploadTicket = UUID()
+    uploadTask?.cancel()
+    uploadTask = nil
+    clipboardTask?.cancel()
+    clipboardTask = nil
+    clipboardTicket = UUID()
+    uploadProgress = nil
+    uploadNotice = nil
+  }
+
+  public func pasteImage(_ data: Data) {
+    guard !isBusy, !isLoading, uploadTask == nil, clipboardTask == nil else { return }
+    let selected = selection
+    let ticket = UUID()
+    clipboardTicket = ticket
+    clipboardTask = Task { [weak self] in
+      guard let self else { return }
+      defer { if ticket == clipboardTicket { clipboardTask = nil } }
+      do {
+        let url = try await attachments.clipboardImage(data)
+        if selected == selection, ticket == clipboardTicket, !Task.isCancelled {
+          upload([url], clipboard: true)
+          await uploadTask?.value
+        }
+        await attachments.removeClipboardImage(url)
+      } catch {
+        if selected == selection, !Task.isCancelled {
+          uploadNotice = "Clipboard image could not be prepared."
+        }
+      }
+    }
+  }
+
+  public func removeAttachment(_ id: String) {
+    guard !isBusy, !isLoading else { return }
+    fileIDs.removeAll { $0 == id }
+    updateText(text)
+  }
+
+  /// Uploads are sequential and explicitly started by the user. Failed sources remain theirs.
+  public func upload(_ sources: [URL]) { upload(sources, clipboard: false) }
+
+  private func upload(_ sources: [URL], clipboard: Bool) {
+    guard clipboard || clipboardTask == nil else { return }
+    guard !isBusy, !isLoading, uploadTask == nil, let channelID else { return }
+    guard sources.count + fileIDs.count <= 10 else {
+      uploadNotice = "Attach at most 10 files per message."
+      return
+    }
+    let current = generation
+    let selected = selection
+    let ticket = UUID()
+    uploadTicket = ticket
+    uploadProgress = 0
+    uploadNotice = nil
+    uploadTask = Task { [weak self] in
+      guard let self else { return }
+      defer {
+        if ticket == uploadTicket {
+          uploadProgress = nil
+          uploadTask = nil
+        }
+      }
+      do {
+        for source in sources {
+          let scoped = source.startAccessingSecurityScopedResource()
+          defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+          let file = try await attachments.upload(
+            source, channelID: channelID,
+            name: clipboard ? "Clipboard image.png" : nil
+          ) {
+            [weak self] value in
+            Task { @MainActor [weak self] in
+              guard let self, ticket == self.uploadTicket else { return }
+              self.uploadProgress = value
+            }
+          }
+          guard current == generation, selected == selection, ticket == uploadTicket else { return }
+          fileIDs.append(file.id)
+          updateText(text)
+          guard await write?.value ?? false else { return }
+        }
+      } catch {
+        guard current == generation, ticket == uploadTicket else { return }
+        if !(error is CancellationError) {
+          uploadNotice =
+            error as? AttachmentFailure == .tooLarge
+            ? "File exceeds the server or local 128 MiB limit."
+            : "Upload failed. Choose or drop the file again to retry."
+        }
+      }
+    }
+  }
 
   public func send() async {
     if pending.count >= 190 {
       notice = "Resolve pending messages in this conversation before sending more."
       return
     }
-    guard !isBusy, !isLoading, editing == nil,
-      Self.validation(text, maximum: maximumLength) == nil,
+    guard !isBusy, !isLoading, !isUploading, editing == nil,
+      Self.validation(text, maximum: maximumLength, fileIDs: fileIDs) == nil,
       pending.count < 190, let client, let token, let storage, channelID != nil
     else { return }
     isBusy = true
@@ -203,6 +326,7 @@ import Observation
       pending.append(record)
       draft = OutgoingMessage(channelID: record.channelID, rootID: record.rootID, message: "")
       text = ""
+      fileIDs = []
       write = nil
       await transmit(record, client: client, token: token, current: current)
     } catch {
@@ -221,7 +345,7 @@ import Observation
     guard current == generation,
       var latest = pending.first(where: { $0.id == id }),
       latest.state == .failed || acknowledgeDuplicateRisk,
-      Self.validation(latest.message, maximum: maximumLength) == nil
+      Self.validation(latest.message, maximum: maximumLength, fileIDs: latest.fileIDs ?? []) == nil
     else { return }
     latest.state = .sending
     do {
@@ -239,11 +363,21 @@ import Observation
   ) async {
     let post: MattermostPost
     do {
-      post = try await client.createPost(
-        CreatePost(
-          channelID: record.channelID, message: record.message,
-          rootID: record.rootID.isEmpty ? nil : record.rootID, correlationID: record.id),
-        token: token)
+      let task = Task {
+        try await client.createPost(
+          CreatePost(
+            channelID: record.channelID, message: record.message,
+            rootID: record.rootID.isEmpty ? nil : record.rootID, correlationID: record.id,
+            fileIDs: record.fileIDs),
+          token: token)
+      }
+      submission = task
+      defer { if current == generation { submission = nil } }
+      post = try await withTaskCancellationHandler {
+        try await task.value
+      } onCancel: {
+        task.cancel()
+      }
       guard current == generation else { return }
       guard post.userID == userID, post.channelID == record.channelID,
         post.rootID == record.rootID
@@ -265,6 +399,7 @@ import Observation
       }
       guard current == generation else { return }
       replace(failed)
+      if let failure = error as? APIError { notice = failure.recoveryMessage }
       if failed.state == .outcomeUnknown { await reconcileRecord(failed, current: current) }
       if error as? APIError == .unauthorized { expire?() }
       return

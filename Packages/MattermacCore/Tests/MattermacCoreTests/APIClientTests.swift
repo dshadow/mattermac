@@ -63,6 +63,31 @@ private actor Delays {
     })
 }
 
+@Test func teamIconUsesAuthenticatedSubpathAndRejectsInvalidImages() async throws {
+  let transport = ScriptedTransport([
+    .response(200, "synthetic-image", ["Content-Type": "image/png"]),
+    .response(200, "<html>proxy error</html>", ["Content-Type": "text/html"]),
+    .response(200, String(repeating: "x", count: 262_145), ["Content-Type": "image/png"]),
+    .response(404, "{}"),
+  ])
+  let api = try client(transport)
+  let token = try SessionToken("syntheticToken")
+  #expect(try await api.teamIcon(teamID: "team1", token: token) == Data("synthetic-image".utf8))
+  for _ in 0..<2 {
+    await #expect(throws: APIError.decodingFailed) {
+      try await api.teamIcon(teamID: "team1", token: token)
+    }
+  }
+  await #expect(throws: APIError.self) {
+    try await api.teamIcon(teamID: "missing", token: token)
+  }
+  let request = try #require(await transport.requests.first)
+  #expect(request.url?.path == "/mattermost/api/v4/teams/team1/image")
+  #expect(request.httpMethod == "GET")
+  #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer syntheticToken")
+  #expect(request.value(forHTTPHeaderField: "Accept") == "image/png")
+}
+
 private func client(
   _ transport: ScriptedTransport,
   policy: APIRetryPolicy = .standard,
@@ -285,7 +310,11 @@ func serverRetryMinimumIsRespected(status: Int) async throws {
   #expect(await transport.requests.count == 1)
 }
 
-@Test(arguments: [URLError.timedOut, .notConnectedToInternet, .secureConnectionFailed])
+@Test(arguments: [
+  URLError.timedOut, .notConnectedToInternet, .cannotFindHost, .dnsLookupFailed,
+  .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+  .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot,
+])
 func networkFailuresAreTyped(code: URLError.Code) async throws {
   let transport = ScriptedTransport([.failure(code)])
   let api = try client(transport, policy: APIRetryPolicy(maximumAttempts: 1))
@@ -296,6 +325,39 @@ func networkFailuresAreTyped(code: URLError.Code) async throws {
   await #expect(throws: expected) {
     try await api.currentUser(token: SessionToken("syntheticToken"))
   }
+}
+
+@Test func deactivatedIdentityRequiresReauthentication() async throws {
+  let transport = ScriptedTransport([
+    .response(200, #"{"id":"user1","username":"removed","delete_at":123}"#)
+  ])
+  await #expect(throws: APIError.unauthorized) {
+    try await client(transport).currentUser(token: SessionToken("syntheticToken"))
+  }
+  #expect(await transport.requests.count == 1)
+}
+
+@Test func malformedPostDictionaryCannotPublishDuplicateIdentities() async throws {
+  let transport = ScriptedTransport([
+    .response(200, "{\"order\":[],\"posts\":{\"post1\":\(postJSON),\"alias\":\(postJSON)}}"),
+    .response(200, "{\"order\":[\"post1\",\"post1\"],\"posts\":{\"post1\":\(postJSON)}}"),
+  ])
+  let api = try client(transport)
+  for _ in 0..<2 {
+    await #expect(throws: APIError.decodingFailed) {
+      try await api.channelPosts(channelID: "channel1", token: SessionToken("syntheticToken"))
+    }
+  }
+  #expect(await transport.requests.count == 2)
+}
+
+@Test func recoveryMessagesDescribeDNSAndTLSWithoutSensitiveDetails() {
+  #expect(APIError.network(code: URLError.cannotFindHost.rawValue).recoveryMessage.contains("DNS"))
+  for code in [URLError.serverCertificateUntrusted, .serverCertificateHasBadDate] {
+    #expect(APIError.network(code: code.rawValue).recoveryMessage.contains("certificate"))
+  }
+  #expect(APIError.decodingFailed.recoveryMessage.contains("unreadable"))
+  #expect(APIError.http(status: 503, retryAfter: nil).recoveryMessage.contains("temporarily"))
 }
 
 @Test(arguments: [

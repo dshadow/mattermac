@@ -12,6 +12,8 @@ import Observation
   public private(set) var browsingHistory = false
   public private(set) var notice: String?
   public private(set) var unread: Set<String> = []
+  public private(set) var reactions: Set<MattermostReaction> = []
+  private var reactionChanges: [MattermostReaction: Bool] = [:]
   public let composition: MessageComposition
   private let storage: AccountPersistence?
   private var client: MattermostAPIClient?
@@ -50,6 +52,7 @@ import Observation
     channelID = nil
     root = nil
     replies = []
+    reactions = []
     hasOlder = true
     browsingHistory = false
     readers = []
@@ -74,6 +77,7 @@ import Observation
     isLoading = false
     changes = [:]
     deleted = []
+    reactionChanges = [:]
   }
 
   public func open(_ post: MattermostPost) {
@@ -105,6 +109,7 @@ import Observation
     let current = UUID()
     generation = current
     isLoading = true
+    reactionChanges = [:]
     changes = [:]
     deleted = []
     notice = nil
@@ -116,6 +121,7 @@ import Observation
           task = nil
           changes = [:]
           deleted = []
+          reactionChanges = [:]
         }
       }
       do {
@@ -123,6 +129,7 @@ import Observation
         let cacheTicket = try await storage?.cache?.beginImport() ?? .max
         guard generation == current, !Task.isCancelled else { return }
         let page = try await client.threadPosts(rootID: rootID, before: cursor, token: token)
+        let baseline = try await client.recoverReactions(page, token: token)
         guard generation == current, !Task.isCancelled else { return }
         guard
           page.posts.values.allSatisfy({
@@ -174,6 +181,17 @@ import Observation
             rawReplies.contains { ($0.createAt, $0.id) < (cursor.createdAt, cursor.id) }
           } ?? !rawReplies.isEmpty
         hasOlder = advanced && rawReplies.count >= 99
+        let incomingIDs = Set(page.posts.keys)
+        if older {
+          reactions = reactions.filter { !incomingIDs.contains($0.postID) }
+          reactions.formUnion(baseline)
+        } else {
+          reactions = Set(baseline)
+        }
+        for (reaction, added) in reactionChanges {
+          if added { reactions.insert(reaction) } else { reactions.remove(reaction) }
+        }
+        trimReactions()
         if root == nil { notice = "Thread root is unavailable. Refresh to check access." }
       } catch {
         guard generation == current, !Task.isCancelled else { return }
@@ -184,6 +202,7 @@ import Observation
         {
           root = nil
           replies = []
+          reactions = []
           notice = "Thread is unavailable or access was removed."
           if error as? APIError == .forbidden { invalidate?() }
         } else {
@@ -218,6 +237,7 @@ import Observation
       return
     }
     if isDeleted {
+      reactions = reactions.filter { $0.postID != post.id }
       if replies.contains(where: { $0.id == post.id }), let count = root?.replyCount {
         root?.replyCount = max(0, count - 1)
       }
@@ -230,7 +250,33 @@ import Observation
       if let count = root?.replyCount { root?.replyCount = count + 1 }
       replies.append(post)
       replies = Array(replies.sorted(by: Self.order).suffix(200))
+      trimReactions()
     }
+  }
+
+  func observeReaction(_ reaction: MattermostReaction, added: Bool) throws {
+    guard rootID != nil else { return }
+    if isLoading {
+      guard reactionChanges.count < 2_000 || reactionChanges[reaction] != nil else {
+        throw WebSocketFailure.capacityExceeded
+      }
+      reactionChanges[reaction] = added
+    }
+    guard root?.id == reaction.postID || replies.contains(where: { $0.id == reaction.postID })
+    else { return }
+    if added {
+      guard reactions.count < 2_000 || reactions.contains(reaction) else {
+        throw WebSocketFailure.capacityExceeded
+      }
+      reactions.insert(reaction)
+    } else {
+      reactions.remove(reaction)
+    }
+  }
+
+  private func trimReactions() {
+    let ids = Set(replies.map(\.id) + [root?.id].compactMap { $0 })
+    reactions = reactions.filter { ids.contains($0.postID) }
   }
 
   private static func order(_ lhs: MattermostPost, _ rhs: MattermostPost) -> Bool {

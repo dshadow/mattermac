@@ -34,6 +34,8 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   public private(set) var navigation = NavigationSnapshot()
   public private(set) var navigationMessage: String?
   public private(set) var readStateMessage: String?
+  public private(set) var channelActionMessage: String?
+  public private(set) var pendingChannelActions: Set<String> = []
   private var acknowledgedRead: ReadReceipt?
   private var pendingReads: Set<ReadReceipt> = []
   public private(set) var isLoadingNavigation = false
@@ -220,6 +222,8 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     navigation = NavigationSnapshot()
     navigationMessage = nil
     readStateMessage = nil
+    channelActionMessage = nil
+    pendingChannelActions = []
     authors = [:]
     avatars = [:]
     clearTeamIcons()
@@ -237,6 +241,60 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   }
 
   public func retry() { restart() }
+
+  /// Publish removal only after the server accepts it; failures leave the row available to retry.
+  public func dismissChannel(_ id: String) async {
+    guard state == .connected, !pendingChannelActions.contains(id), let credential,
+      let channel = synchronization.channels.first(where: { $0.id == id })
+    else { return }
+    let current = runID
+    pendingChannelActions.insert(id)
+    channelActionMessage = nil
+    defer {
+      if self.credential == credential { pendingChannelActions.remove(id) }
+    }
+    do {
+      let server = try MattermostServer(
+        credential.serverAddress, allowInsecureLocalhost: allowInsecureLocalhost)
+      let client = try makeClient(server)
+      if channel.type == "D" || channel.type == "G" {
+        try await client.setConversationVisible(
+          false, channel: channel, userID: credential.userID, token: credential.token)
+      } else {
+        try await client.leaveChannel(
+          channelID: id, userID: credential.userID, token: credential.token)
+      }
+      guard isCurrent(current) else { return }
+      let remaining = synchronization.channels.filter { $0.id != id }
+      synchronization.setChannels(remaining)
+      if thread.channelID == id { thread.close() }
+      if search.contextChannelID == id { search.closeContext() }
+      navigationWorker?.cancel()
+      navigationWorker = nil
+      navigationTaskID = nil
+      do {
+        try await storage?.cache?.replaceChannels(remaining)
+      } catch {
+        guard isCurrent(current) else { return }
+        cacheMessage = "Could not update local cache. Reconnecting will retry."
+      }
+      guard isCurrent(current) else { return }
+      // Cancel in-flight navigation snapshots and reconcile membership/visibility authoritatively.
+      restart()
+    } catch {
+      guard isCurrent(current) else { return }
+      if error as? APIError == .unauthorized {
+        let callback = unauthorized
+        stop()
+        callback?()
+      } else {
+        channelActionMessage =
+          error as? APIError == .forbidden
+          ? "Your server does not permit this action."
+          : "Could not leave or close this conversation. Try again."
+      }
+    }
+  }
 
   /// Views must additionally require a key, active window at the bottom of the timeline.
   public var readReceipt: ReadReceipt? {
@@ -733,7 +791,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   ) async throws {
     let token = try credential.token
     let teams = try await client.teams(token: token)
-    let joined = try await client.allChannels(token: token)
+    let joined = try await client.sidebarChannels(userID: credential.userID, token: token)
     let channels = Dictionary(joined.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
     guard isCurrent(current) else { throw CancellationError() }
     let cache = storage?.cache
@@ -817,7 +875,8 @@ private enum MembershipInvalidation: Error { case refreshRequired }
           let notificationUser = try await client.currentUser(token: credential.token)
           var notificationMembers: [String: NavigationMembership] = [:]
           snapshot.teams = navigation.teams
-          let joined = try await client.allChannels(token: credential.token)
+          let joined = try await client.sidebarChannels(
+            userID: credential.userID, token: credential.token)
           let indexed = Dictionary(joined.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
           for team in snapshot.teams {
             let members = try await client.channelMemberships(

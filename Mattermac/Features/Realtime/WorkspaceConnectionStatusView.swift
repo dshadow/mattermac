@@ -4,6 +4,7 @@ import SwiftUI
 /// Keep loading/error observation out of the sidebar's view body.
 struct WorkspaceConnectionStatusView: View {
   let realtime: RealtimeSession
+  let serverAddress: String
 
   var body: some View {
     HStack {
@@ -17,6 +18,8 @@ struct WorkspaceConnectionStatusView: View {
       {
         Text(message).lineLimit(2)
       }
+      Spacer()
+      Text(serverAddress).lineLimit(1)
     }
     .font(.caption).foregroundStyle(.secondary).padding(8)
   }

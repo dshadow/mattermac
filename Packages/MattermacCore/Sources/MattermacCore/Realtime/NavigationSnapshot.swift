@@ -23,19 +23,16 @@ public struct NavigationBadge: Sendable, Equatable {
 }
 
 public enum ChannelGroup: String, CaseIterable, Sendable {
+  case favorites = "Favorites"
   case channels = "Channels"
-  case privateChannels = "Private Channels"
   case directMessages = "Direct Messages"
-  case groupMessages = "Group Messages"
-  case other = "Other Channels"
 
-  public func contains(_ channel: MattermostChannel) -> Bool {
-    switch self {
-    case .channels: channel.type == "O"
-    case .privateChannels: channel.type == "P"
+  public func contains(_ channel: MattermostChannel, favoriteIDs: Set<String> = []) -> Bool {
+    if favoriteIDs.contains(channel.id) { return self == .favorites }
+    return switch self {
+    case .favorites: false
+    case .channels: channel.type != "D"
     case .directMessages: channel.type == "D"
-    case .groupMessages: channel.type == "G"
-    case .other: !["O", "P", "D", "G"].contains(channel.type)
     }
   }
 }

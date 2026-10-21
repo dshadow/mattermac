@@ -105,6 +105,9 @@ private final class TestSocketTransport: WebSocketTransport {
 
 private actor RealtimeHTTP: HTTPTransport {
   var teamlessDirectMessages = false
+  var channelDismissed = false
+  var dismissFailure: APIError?
+  func failDismissal(_ failure: APIError?) { dismissFailure = failure }
   var presenceDenied = false
   var identityFailure: APIError?
   var identityRequests = 0
@@ -142,12 +145,27 @@ private actor RealtimeHTTP: HTTPTransport {
   func send(_ request: URLRequest) async throws -> HTTPResponse {
     let path = request.url!.path
     let json: String
-    if path.hasSuffix("/members/me/view") {
+    if request.httpMethod == "DELETE", path.hasSuffix("/members/user1") {
+      if let dismissFailure { throw dismissFailure }
+      channelDismissed = true
+      json = "{}"
+    } else if path.hasSuffix("/members/me/view") {
       let body = try JSONSerialization.jsonObject(with: request.httpBody!) as? [String: Any]
       if let channelID = body?["channel_id"] as? String { viewedChannels.append(channelID) }
       if let viewFailure { throw viewFailure }
       mentions = 0
       json = #"{"status":"OK"}"#
+    } else if path.hasSuffix("/preferences") {
+      if request.httpMethod == "PUT" {
+        if let dismissFailure { throw dismissFailure }
+        channelDismissed = true
+        json = "{}"
+      } else {
+        json =
+          channelDismissed
+          ? #"[{"user_id":"user1","category":"direct_channel_show","name":"other","value":"false"}]"#
+          : "[]"
+      }
     } else if path.hasSuffix("/users/me") {
       identityRequests += 1
       if let identityFailure { throw identityFailure }
@@ -161,9 +179,11 @@ private actor RealtimeHTTP: HTTPTransport {
         : #"[{"id":"team1","name":"test","display_name":"Test"}]"#
     } else if path.hasSuffix("/channels") {
       json =
-        teamlessDirectMessages
-        ? #"[{"id":"channel1","team_id":"","name":"user1__other","display_name":"","type":"D","total_msg_count":10,"last_post_at":100}]"#
-        : #"[{"id":"channel1","team_id":"team1","name":"test","display_name":"Test","type":"O"}]"#
+        channelDismissed && !teamlessDirectMessages
+        ? "[]"
+        : teamlessDirectMessages
+          ? #"[{"id":"channel1","team_id":"","name":"user1__other","display_name":"","type":"D","total_msg_count":10,"last_post_at":100}]"#
+          : #"[{"id":"channel1","team_id":"team1","name":"test","display_name":"Test","type":"O"}]"#
     } else if path.hasSuffix("/members/me") {
       json = #"{"channel_id":"channel1","msg_count":8,"mention_count":1}"#
     } else if path.hasSuffix("/status/ids") {
@@ -204,6 +224,34 @@ private actor RealtimeHTTP: HTTPTransport {
         headerFields: path.hasSuffix("/image") ? ["Content-Type": "image/png"] : nil
       )!)
   }
+}
+
+@Test(arguments: [false, true]) @MainActor
+func dismissingChannelRemovesSelectionAndSurvivesReconnect(direct: Bool) async throws {
+  let initial = TestSocket()
+  initial.push(try eventBytes("hello"))
+  let next = TestSocket()
+  next.push(try eventBytes("hello"))
+  let http = RealtimeHTTP()
+  if direct { await http.useTeamlessDirectMessages() }
+  let session = realtime(sockets: TestSocketTransport([initial, next]), http: http)
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.state == .connected }
+  await http.failDismissal(.forbidden)
+  await session.dismissChannel("channel1")
+  #expect(session.synchronization.selectedChannelID == "channel1")
+  #expect(session.synchronization.channels.count == 1)
+  #expect(session.channelActionMessage == "Your server does not permit this action.")
+  #expect(session.pendingChannelActions.isEmpty)
+  await http.failDismissal(nil)
+  await session.dismissChannel("channel1")
+  try await eventually { session.state == .connected }
+  #expect(session.synchronization.channels.isEmpty)
+  #expect(session.synchronization.selectedChannelID == nil)
+  #expect(session.synchronization.posts.isEmpty)
+  #expect(session.channelActionMessage == nil)
+  #expect(session.pendingChannelActions.isEmpty)
 }
 
 @Test @MainActor func reconnectPreservesRateLimitDeadlineAcrossManualRetryAndNetworkChange()

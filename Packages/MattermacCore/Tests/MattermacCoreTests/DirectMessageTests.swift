@@ -13,6 +13,7 @@ private actor DirectMessageHTTP: HTTPTransport {
     self.delayed = delayed
   }
   func release() {
+    delayed = false
     pending?.resume()
     pending = nil
   }
@@ -182,5 +183,8 @@ private func directCredential() throws -> SessionCredential {
   #expect(await worker.value)
   #expect(published == ["conversation"])
   #expect(session.results.isEmpty && !session.isOpening)
-  #expect(await http.requests.count == 2)
+  let requests = await http.requests
+  #expect(requests.count == 3)
+  #expect(requests.last?.httpMethod == "PUT")
+  #expect(requests.last?.url?.path == "/chat/api/v4/users/me/preferences")
 }

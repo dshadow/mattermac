@@ -42,6 +42,58 @@ private actor Delays {
   func append(_ value: TimeInterval) { values.append(value) }
 }
 
+@Test func leaveAndCloseUseDistinctAuthenticatedMutationsWithoutRetry() async throws {
+  let transport = ScriptedTransport([
+    .response(200, "{}"), .response(200, "{}"), .response(200, "{}"), .failure(.timedOut),
+  ])
+  let api = try client(transport)
+  let token = try SessionToken("syntheticToken")
+  let direct = try JSONDecoder().decode(
+    MattermostChannel.self,
+    from: Data(#"{"id":"dm","team_id":"","name":"user1__peer","display_name":"","type":"D"}"#.utf8))
+  try await api.leaveChannel(channelID: "channel1", userID: "user1", token: token)
+  try await api.setConversationVisible(false, channel: direct, userID: "user1", token: token)
+  try await api.setConversationVisible(true, channel: direct, userID: "user1", token: token)
+  await #expect(throws: APIError.timedOut) {
+    try await api.leaveChannel(channelID: "channel2", userID: "user1", token: token)
+  }
+  let requests = await transport.requests
+  #expect(requests.count == 4)
+  #expect(requests[0].httpMethod == "DELETE")
+  #expect(requests[0].url?.path == "/mattermost/api/v4/channels/channel1/members/user1")
+  #expect(requests[1].httpMethod == "PUT")
+  #expect(requests[1].url?.path == "/mattermost/api/v4/users/user1/preferences")
+  for (index, value) in [(1, "false"), (2, "true")] {
+    let body = try JSONDecoder().decode(
+      [ConversationPreference].self, from: #require(requests[index].httpBody))
+    #expect(body.count == 1)
+    #expect(body[0].userID == "user1")
+    #expect(body[0].category == "direct_channel_show")
+    #expect(body[0].name == "peer")
+    #expect(body[0].value == value)
+  }
+  #expect(
+    requests.allSatisfy {
+      $0.value(forHTTPHeaderField: "Authorization") == "Bearer syntheticToken"
+    })
+}
+
+@Test func sidebarFiltersClosedConversationsButKeepsJoinedChannels() async throws {
+  let transport = ScriptedTransport([
+    .response(
+      200,
+      #"[{"id":"dm","team_id":"","name":"peer__user1","display_name":"","type":"D"},{"id":"group","team_id":"","name":"group","display_name":"Group","type":"G"},{"id":"open","team_id":"team1","name":"open","display_name":"Open","type":"O"},{"id":"visible","team_id":"","name":"user1__other","display_name":"","type":"D"}]"#
+    ),
+    .response(
+      200,
+      #"[{"user_id":"user1","category":"direct_channel_show","name":"peer","value":"false"},{"user_id":"user1","category":"group_channel_show","name":"group","value":"false"}]"#
+    ),
+  ])
+  let visible = try await client(transport).sidebarChannels(
+    userID: "user1", token: SessionToken("syntheticToken"))
+  #expect(visible.map(\.id) == ["open", "visible"])
+}
+
 @Test func historyCursorAndAvatarUseAuthenticatedSubpathEndpoints() async throws {
   let transport = ScriptedTransport([
     .response(200, "{\"order\":[\"post1\"],\"posts\":{\"post1\":\(postJSON)}}"),

@@ -6,12 +6,27 @@ struct WorkspaceView: View {
   let user: MattermostUser?
   let serverAddress: String
   @AppStorage("showTeamLabels") private var showTeamLabels = false
+  @AppStorage private var favoriteChannelIDsData: Data
   @State private var selectedTeamID: String?
   @State private var columnVisibility: NavigationSplitViewVisibility = .all
   @State private var showingNewConversation = false
   @State private var showingSearch = false
   @State private var channelQuery = ""
   @FocusState private var focus: WorkspaceFocus?
+
+  init(realtime: RealtimeSession, user: MattermostUser?, serverAddress: String) {
+    self.realtime = realtime
+    self.user = user
+    self.serverAddress = serverAddress
+    // Scope local favorites to the signed-in account, including its server.
+    let account = [serverAddress, user?.id ?? ""]
+    let key = (try? JSONEncoder().encode(account))?.base64EncodedString() ?? ""
+    _favoriteChannelIDsData = AppStorage(wrappedValue: Data(), "favoriteChannelIDs.\(key)")
+  }
+
+  private var favoriteChannelIDs: Set<String> {
+    Set((try? JSONDecoder().decode([String].self, from: favoriteChannelIDsData)) ?? [])
+  }
 
   private var channels: [MattermostChannel] {
     let visible = realtime.synchronization.channels.filter {
@@ -37,8 +52,15 @@ struct WorkspaceView: View {
   var body: some View {
     VStack(spacing: 0) {
       workspace
+      if let message = realtime.channelActionMessage {
+        Text(message)
+          .font(.callout)
+          .foregroundStyle(.red)
+          .padding(8)
+          .accessibilityLabel(message)
+      }
       Divider()
-      WorkspaceConnectionStatusView(realtime: realtime)
+      WorkspaceConnectionStatusView(realtime: realtime, serverAddress: serverAddress)
     }
   }
 
@@ -46,37 +68,58 @@ struct WorkspaceView: View {
     NavigationSplitView(columnVisibility: $columnVisibility) {
       VStack(spacing: 0) {
         List(selection: Binding(get: { selectedTeamID }, set: selectTeam)) {
-          Section("Teams") {
+          Section {
             ForEach(realtime.navigation.teams) { team in
               let title = team.displayName.isEmpty ? team.name : team.displayName
-              HStack {
-                Label {
-                  if showTeamLabels { Text(title).lineLimit(1) }
-                } icon: {
+              VStack(spacing: 4) {
+                Group {
                   if let data = realtime.teamIcons[team.id], let image = NSImage(data: data) {
                     Image(nsImage: image).resizable().scaledToFit()
                       .frame(width: 40, height: 40)
                       .clipShape(RoundedRectangle(cornerRadius: 4))
                   } else {
-                    Image(systemName: "person.3").frame(width: 40, height: 40)
+                    Text(String(title.prefix(2)).uppercased())
+                      .font(.system(size: 14, weight: .semibold))
+                      .foregroundStyle(.secondary)
+                      .frame(width: 40, height: 40)
+                      .background(Color.secondary.opacity(0.15))
+                      .clipShape(RoundedRectangle(cornerRadius: 4))
                   }
                 }
                 .accessibilityLabel(title)
-                Spacer()
-                if realtime.synchronization.channels.contains(where: {
-                  $0.teamID == team.id && realtime.navigation.badges[$0.id]?.unread == true
-                }) {
-                  Image(systemName: "circle.fill").font(.system(size: 7))
-                    .accessibilityLabel("Unread channels")
+                .overlay(alignment: .topTrailing) {
+                  if realtime.synchronization.channels.contains(where: {
+                    $0.teamID == team.id && realtime.navigation.badges[$0.id]?.unread == true
+                  }) {
+                    Image(systemName: "circle.fill")
+                      .font(.system(size: 8))
+                      .foregroundStyle(Color.green)
+                      // Rasterize the badge so sidebar vibrancy cannot blend it with the icon.
+                      .drawingGroup()
+                      .offset(x: 3, y: -3)
+                      .accessibilityLabel("Unread channels")
+                  }
+                }
+                if showTeamLabels {
+                  Text(title)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: 65)
                 }
               }
+              .frame(maxWidth: .infinity, alignment: .center)
+              .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+              .listRowSeparator(.hidden)
               .help(title)
               .tag(team.id)
               .task { await realtime.loadTeamIcon(team.id) }
             }
           }
+          .listSectionSeparator(.hidden)
         }
-        .listStyle(.sidebar)
+        .listStyle(.plain)
+        .contentMargins(.horizontal, 0, for: .scrollContent)
         .focused($focus, equals: .teams)
         .accessibilityLabel("Teams")
         .overlay {
@@ -89,15 +132,28 @@ struct WorkspaceView: View {
           }
         }
         Divider()
-        VStack(alignment: .leading, spacing: 4) {
-          Label(user?.username ?? "Signed in", systemImage: "person.crop.circle")
-            .font(.headline).lineLimit(1)
-          Text(serverAddress).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        VStack(spacing: 4) {
+          Image(systemName: "person.crop.square.fill")
+            .resizable()
+            .scaledToFit()
+            .frame(width: 40, height: 40)
+            .foregroundStyle(.secondary)
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+          if showTeamLabels {
+            Text(user?.username ?? "Signed in")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+              .frame(maxWidth: 65)
+          }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity)
         .padding(12)
+        .help(user?.username ?? "Signed in")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(user?.username ?? "Signed in")
       }
-      .navigationSplitViewColumnWidth(min: 140, ideal: 180, max: 260)
+      .navigationSplitViewColumnWidth(65)
     } content: {
       VStack(spacing: 0) {
         TextField("Find channel or conversation", text: $channelQuery)
@@ -121,18 +177,46 @@ struct WorkspaceView: View {
             set: { if let id = $0 { realtime.selectChannel(id) } })
         ) {
           ForEach(ChannelGroup.allCases, id: \.self) { group in
-            let items = filteredChannels.filter { group.contains($0) }
-            if !items.isEmpty {
-              Section(group.rawValue) {
-                ForEach(items) { channel in
-                  ChannelSidebarRow(
-                    channel: channel,
-                    title: realtime.navigation.title(for: channel, currentUserID: user?.id ?? ""),
-                    badge: realtime.navigation.badges[channel.id],
-                    presence: presence(for: channel)
-                  )
-                  .equatable()
-                  .tag(channel.id)
+            let favorites = favoriteChannelIDs
+            let items = filteredChannels.filter { group.contains($0, favoriteIDs: favorites) }
+            Section(group.rawValue) {
+              if group == .favorites && items.isEmpty && channelQuery.isEmpty {
+                Text("Right-click a conversation to add favorites.")
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+              }
+              ForEach(items) { channel in
+                ChannelSidebarRow(
+                  channel: channel,
+                  title: realtime.navigation.title(for: channel, currentUserID: user?.id ?? ""),
+                  badge: realtime.navigation.badges[channel.id],
+                  presence: presence(for: channel)
+                )
+                .equatable()
+                .tag(channel.id)
+                .contextMenu {
+                  Button(
+                    favorites.contains(channel.id) ? "Remove from Favorites" : "Add to Favorites",
+                    systemImage: favorites.contains(channel.id) ? "star.slash" : "star"
+                  ) {
+                    toggleFavorite(channel.id)
+                  }
+                  Divider()
+                  if channel.type == "D" || channel.type == "G" {
+                    Button("Close conversation", systemImage: "xmark") {
+                      Task { await realtime.dismissChannel(channel.id) }
+                    }
+                    .disabled(
+                      realtime.state != .connected
+                        || realtime.pendingChannelActions.contains(channel.id))
+                  } else {
+                    Button("Leave channel", systemImage: "rectangle.portrait.and.arrow.right") {
+                      Task { await realtime.dismissChannel(channel.id) }
+                    }
+                    .disabled(
+                      realtime.state != .connected
+                        || realtime.pendingChannelActions.contains(channel.id))
+                  }
                 }
               }
             }
@@ -241,12 +325,23 @@ struct WorkspaceView: View {
   }
 
   private func moveChannel(by offset: Int) {
-    let ordered = ChannelGroup.allCases.flatMap { group in channels.filter { group.contains($0) } }
+    let favorites = favoriteChannelIDs
+    let ordered = ChannelGroup.allCases.flatMap { group in
+      channels.filter { group.contains($0, favoriteIDs: favorites) }
+    }
     guard !ordered.isEmpty else { return }
     let index =
       ordered.firstIndex { $0.id == selectedChannel?.id }
       ?? (offset > 0 ? -1 : 0)
     realtime.selectChannel(ordered[(index + offset + ordered.count) % ordered.count].id)
+  }
+
+  private func toggleFavorite(_ channelID: String) {
+    var favorites = favoriteChannelIDs
+    if !favorites.insert(channelID).inserted { favorites.remove(channelID) }
+    if let data = try? JSONEncoder().encode(favorites.sorted()) {
+      favoriteChannelIDsData = data
+    }
   }
 }
 

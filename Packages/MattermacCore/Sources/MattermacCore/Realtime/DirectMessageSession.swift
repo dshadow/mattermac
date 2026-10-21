@@ -95,6 +95,9 @@ public struct UserPresence: Decodable, Sendable {
       let channel = try await client.openConversation(
         userIDs: userIDs + [credential.userID], token: credential.token)
       guard current == generation, !Task.isCancelled else { return false }
+      try await client.setConversationVisible(
+        true, channel: channel, userID: credential.userID, token: credential.token)
+      guard current == generation, !Task.isCancelled else { return false }
       try await publish(channel)
       guard current == generation, !Task.isCancelled else { return false }
       clearSearch()

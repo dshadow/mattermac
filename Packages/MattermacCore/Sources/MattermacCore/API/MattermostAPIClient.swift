@@ -288,7 +288,7 @@ public struct MattermostAPIClient: Sendable {
     return statuses
   }
 
-  private func encode(_ body: some Encodable) throws -> Data {
+  func encode(_ body: some Encodable) throws -> Data {
     do { return try JSONEncoder().encode(body) } catch { throw APIError.encodingFailed }
   }
 
@@ -307,6 +307,7 @@ public struct MattermostAPIClient: Sendable {
       APIOperation.login, .logout, .createPost, .editPost, .deletePost,
       .createDirectChannel, .createGroupChannel,
       .viewChannel, .addReaction, .removeReaction,
+      .leaveChannel, .savePreferences,
     ].contains(
       operation)
     var request = URLRequest(
@@ -318,8 +319,10 @@ public struct MattermostAPIClient: Sendable {
           .contains(
             operation)
       ? "GET" : "POST"
-    if operation == .editPost { request.httpMethod = "PUT" }
-    if operation == .deletePost || operation == .removeReaction { request.httpMethod = "DELETE" }
+    if operation == .editPost || operation == .savePreferences { request.httpMethod = "PUT" }
+    if [.deletePost, .removeReaction, .leaveChannel].contains(operation) {
+      request.httpMethod = "DELETE"
+    }
     request.httpShouldHandleCookies = false
     request.setValue(
       operation == .avatar || operation == .teamIcon

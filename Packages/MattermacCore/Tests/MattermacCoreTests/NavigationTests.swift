@@ -25,8 +25,18 @@ private func navigationChannel(type: String = "O", count: Int? = nil) -> Matterm
 }
 
 @Test func groupsIncludeEveryChannelExactlyOnce() {
+  #expect(ChannelGroup.allCases == [.favorites, .channels, .directMessages])
   for type in ["O", "P", "D", "G", "future"] {
-    #expect(ChannelGroup.allCases.filter { $0.contains(navigationChannel(type: type)) }.count == 1)
+    let channel = navigationChannel(type: type)
+    #expect(ChannelGroup.allCases.filter { $0.contains(channel) }.count == 1)
+    #expect(ChannelGroup.channels.contains(channel) == (type != "D"))
+    #expect(ChannelGroup.directMessages.contains(channel) == (type == "D"))
+    #expect(
+      ChannelGroup.allCases.filter { $0.contains(channel, favoriteIDs: [channel.id]) }
+        == [.favorites])
+    #expect(
+      ChannelGroup.allCases.filter { $0.contains(channel, favoriteIDs: ["another-channel"]) }
+        == ChannelGroup.allCases.filter { $0.contains(channel) })
   }
 }
 

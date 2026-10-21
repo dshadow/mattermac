@@ -173,6 +173,7 @@ struct ComposerTextView: NSViewRepresentable {
     editor.insertionPointColor = .textColor
     editor.submit = submit
     editor.sendWithEnter = sendWithEnter
+    editor.isContinuousSpellCheckingEnabled = true
     editor.isAutomaticQuoteSubstitutionEnabled = false
     editor.isAutomaticDashSubstitutionEnabled = false
     editor.font = .preferredFont(forTextStyle: .body)

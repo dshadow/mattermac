@@ -84,20 +84,19 @@ struct MessageTimelineView: View {
                 await realtime.loadAuthor(post.userID)
               }
               if !post.isSystem {
+                // Reply in thread button
                 Button {
                   realtime.thread.open(post)
                 } label: {
                   HStack(spacing: 6) {
-                    Image(systemName: "bubble.left.and.bubble.right")
-                    if post.rootID.isEmpty {
-                      let count = replyCount(post)
-                      Text(count > 0 ? "\(count) replies" : "Reply in thread")
-                    } else {
-                      Text("View thread")
+                    Image(systemName: "arrow.turn.up.left")
+                    let count = replyCount(post)
+                    if count > 0 {
+                      Text("\(count)")
                     }
-                    if realtime.thread.unread.contains(post.threadID) {
-                      Text("New activity").foregroundStyle(.tint)
-                    }
+                    //if realtime.thread.unread.contains(post.threadID) {
+                    //  Text("New activity").foregroundStyle(.tint)
+                    //}
                   }
                   .font(.caption)
                 }

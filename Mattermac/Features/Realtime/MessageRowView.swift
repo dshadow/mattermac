@@ -13,6 +13,8 @@ struct MessageRowView: View {
   var reactionSession: ReactionSession? = nil
   var reactionsEnabled = false
   var attachments: AttachmentSession? = nil
+  var replyCount = 0
+  var openThread: (() -> Void)? = nil
 
   private var date: Date { Date(timeIntervalSince1970: Double(post.createAt) / 1_000) }
   private var name: String {
@@ -42,20 +44,49 @@ struct MessageRowView: View {
       .frame(width: 32, height: 32).clipShape(RoundedRectangle(cornerRadius: 6))
       .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 4) {
-        HStack(spacing: 8) {
-          if !grouped { Text(post.isSystem ? "System" : name).fontWeight(.semibold) }
-          Text(date, format: .dateTime.month(.abbreviated).day().hour().minute())
-            .font(.caption).foregroundStyle(.secondary)
-          if (post.editAt ?? 0) > 0 {
-            Text("edited").font(.caption).foregroundStyle(.secondary)
+        // Header Stack
+        HStack {
+          // User Name and Date Time Stack
+          HStack(spacing: 8) {
+            if !grouped { Text(post.isSystem ? "System" : name).fontWeight(.semibold) }
+            Text(date, format: .dateTime.month(.abbreviated).day().hour().minute())
+              .font(.caption).foregroundStyle(.secondary)
+            if (post.editAt ?? 0) > 0 {
+              Text("edited").font(.caption).foregroundStyle(.secondary)
+            }
+          }
+          .accessibilityElement(children: .ignore)
+          .accessibilityLabel(
+            "\(post.isSystem ? "System" : name), \(date.formatted()), \((post.editAt ?? 0) > 0 ? "edited" : "")"
+          )
+          Spacer()
+          if !post.isSystem, let openThread {
+            // Reply in thread button
+            Button {
+              openThread()
+            } label: {
+              HStack(spacing: 6) {
+                Image(systemName: "arrow.turn.up.left")
+                if replyCount > 0 {
+                  Text("\(replyCount)")
+                }
+              }
+              .font(.caption)
+            }
+            .buttonStyle(.borderless)
+            .help("Reply in thread")
+            .accessibilityLabel("Reply in thread")
           }
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(
-          "\(post.isSystem ? "System" : name), \(date.formatted()), \((post.editAt ?? 0) > 0 ? "edited" : "")"
-        )
-        MessageTextView(message: post.message, emoji: emoji)
-          .foregroundStyle(post.isSystem ? .secondary : .primary)
+        // Message Stack
+        HStack(alignment: .top, spacing: 10) {
+          if !post.rootID.isEmpty {
+            Rectangle().fill(.secondary.opacity(0.4)).frame(width: 3)
+          }
+          MessageTextView(message: post.message, emoji: emoji)
+            .foregroundStyle(post.isSystem ? .secondary : .primary)
+        }
+        .fixedSize(horizontal: false, vertical: true)
         if let attachments, let ids = post.fileIDs, !ids.isEmpty {
           MessageAttachmentsView(ids: ids, session: attachments)
         }

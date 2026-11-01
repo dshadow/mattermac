@@ -62,7 +62,9 @@ struct MessageTimelineView: View {
                 reactions: realtime.synchronization.reactions.filter { $0.postID == post.id },
                 emoji: realtime.messageEmoji, reactionSession: realtime.reactions,
                 reactionsEnabled: realtime.state == .connected,
-                attachments: realtime.composition.attachments
+                attachments: realtime.composition.attachments,
+                replyCount: replyCount(post),
+                openThread: { realtime.thread.open(post) }
               )
               .id(post.id)
               .contextMenu {
@@ -82,26 +84,6 @@ struct MessageTimelineView: View {
               }
               .task(id: "\(post.userID)-\(realtime.state == .connected)") {
                 await realtime.loadAuthor(post.userID)
-              }
-              if !post.isSystem {
-                // Reply in thread button
-                Button {
-                  realtime.thread.open(post)
-                } label: {
-                  HStack(spacing: 6) {
-                    Image(systemName: "arrow.turn.up.left")
-                    let count = replyCount(post)
-                    if count > 0 {
-                      Text("\(count)")
-                    }
-                    //if realtime.thread.unread.contains(post.threadID) {
-                    //  Text("New activity").foregroundStyle(.tint)
-                    //}
-                  }
-                  .font(.caption)
-                }
-                .buttonStyle(.borderless)
-                .padding(.leading, 56).padding(.bottom, 8)
               }
             }
             Color.clear.frame(height: 1).id("timeline-bottom")

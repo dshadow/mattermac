@@ -80,15 +80,17 @@ struct ReactionEmojiView: View {
   }
 
   private func thumbnail(_ data: Data) -> NSImage? {
-    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-      let image = CGImageSourceCreateThumbnailAtIndex(
-        source, 0,
-        [
-          kCGImageSourceCreateThumbnailFromImageAlways: true,
-          kCGImageSourceThumbnailMaxPixelSize: 40,
-          kCGImageSourceCreateThumbnailWithTransform: true,
-        ] as CFDictionary)
-    else { return nil }
-    return NSImage(cgImage: image, size: NSSize(width: 18, height: 18))
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+    let options =
+      [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceThumbnailMaxPixelSize: 40,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+      ] as CFDictionary
+    let cgImage =
+      CGImageSourceCreateThumbnailAtIndex(source, 0, options)
+      ?? CGImageSourceCreateImageAtIndex(source, 0, nil)
+    guard let cgImage else { return nil }
+    return NSImage(cgImage: cgImage, size: NSSize(width: 18, height: 18))
   }
 }

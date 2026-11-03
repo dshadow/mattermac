@@ -180,11 +180,6 @@ struct WorkspaceView: View {
             let favorites = favoriteChannelIDs
             let items = filteredChannels.filter { group.contains($0, favoriteIDs: favorites) }
             Section(group.rawValue) {
-              /*if group == .favorites && items.isEmpty && channelQuery.isEmpty {
-                Text("Right-click a conversation to add favorites.")
-                  .font(.caption)
-                  .foregroundStyle(.secondary)
-              }*/
               ForEach(items) { channel in
                 ChannelSidebarRow(
                   channel: channel,

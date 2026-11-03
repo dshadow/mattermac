@@ -160,6 +160,7 @@ formatter, describe your changes, and include screenshots for UI changes.
 - [Progress](PROGRESS.md): current work and validation results.
 - [Architecture decisions](DECISIONS.md): design choices and rationale.
 - [Signing guide](docs/signing.md): signing setup and credential persistence requirements.
+- [Security review](docs/security.md): credential storage, TLS, logout and residual limits.
 - [Real-time synchronization](docs/realtime.md): connection lifecycle and recovery boundaries.
 - [Local persistence](docs/persistence.md): cache retention, migrations and durable unsent work.
 - [Message composition](docs/composition.md): drafts, sending, recovery, editing and deletion.

@@ -34,6 +34,8 @@ public enum CredentialStoreError: Error { case unavailable, invalidRecord }
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: service,
       kSecAttrAccount as String: account,
+      // File-based Keychain keeps local self-signed continuity; never iCloud-sync this item.
+      kSecAttrSynchronizable as String: false,
       kSecUseDataProtectionKeychain as String: false,
       kSecUseAuthenticationContext as String: context,
     ]

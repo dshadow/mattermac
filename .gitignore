@@ -8,6 +8,7 @@
 secrets/
 tmp/
 .codex/tmp/
+.agents
 
 # Xcode and Swift Package Manager build products and user state.
 .DS_Store
@@ -18,3 +19,7 @@ build/
 *.xcuserstate
 xcuserdata/
 *.xcresult
+
+# Local scratch files.
+list.json
+gen_mfa_code.sh

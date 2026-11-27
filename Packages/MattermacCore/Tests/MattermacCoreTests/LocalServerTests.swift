@@ -845,3 +845,207 @@ private func localTestCode(_ secret: String) throws -> String {
   }
   await archive()
 }
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MATTERMAC_LOCAL_INTEGRATION"] == "1"))
+@MainActor func localComposeSessionExpirationAndReauthentication() async throws {
+  let environment = ProcessInfo.processInfo.environment
+  guard let login = environment["MATTERMOST_TEST_USERNAME"] ?? environment["MATTERMOST_TEST_EMAIL"],
+    let password = environment["MATTERMOST_TEST_PASSWORD"], !login.isEmpty, !password.isEmpty,
+    let secret = environment["MATTERMOST_TEST_TOTP_SECRET"], !secret.isEmpty
+  else { throw LocalServerTestError.missingCredentials }
+  let address = "http://127.0.0.1:8065"
+  let store = LocalServerCredentialStore()
+  let realtime = RealtimeSession(allowInsecureLocalhost: true)
+  let session = AuthenticationSession(
+    store: store, realtime: realtime, allowInsecureLocalhost: true)
+  await session.start()
+  await session.login(
+    address: address, loginID: login, password: password, mfaCode: try localTestCode(secret))
+  do {
+    guard session.phase == .authenticated, let issued = store.credential else {
+      throw LocalServerTestError.acceptanceFailed
+    }
+    try await waitForLocalConnection(realtime)
+    // Revoke the session on the server, as an administrator or another client would.
+    let server = try MattermostServer(address, allowInsecureLocalhost: true)
+    try await MattermostAPIClient(server: server).logout(token: issued.token)
+    await session.verify()
+    #expect(session.phase == .reauthenticationRequired)
+    #expect(session.user == nil)
+    #expect(session.message?.contains("session expired") == true)
+    #expect(realtime.state == .stopped)
+    // REST work is refused locally while expired, and the stale token is never reused.
+    await #expect(throws: AuthenticationError.self) {
+      try await session.perform { try await $0.currentUser(token: $1) }
+    }
+    // Same-account reauthentication needs a fresh TOTP step; the server rejects code replay.
+    let step = 30.0
+    let wait = step - Date().timeIntervalSince1970.truncatingRemainder(dividingBy: step) + 1
+    try await Task.sleep(for: .seconds(wait))
+    await session.login(
+      address: address, loginID: login, password: password, mfaCode: try localTestCode(secret))
+    guard session.phase == .authenticated, let renewed = store.credential else {
+      throw LocalServerTestError.acceptanceFailed
+    }
+    let renewedValue = try renewed.token.value
+    let issuedValue = try issued.token.value
+    #expect(renewedValue != issuedValue)
+    #expect(renewed.userID == issued.userID)
+    try await waitForLocalConnection(realtime)
+    await session.verify()
+    #expect(session.phase == .authenticated)
+  } catch {
+    await session.logout()
+    throw error
+  }
+  await session.logout()
+  #expect(session.phase == .signedOut)
+  #expect(store.credential == nil)
+  #expect(realtime.state == .stopped)
+}
+
+/// Models process death around `POST /posts`: the request is dropped before the server sees it, or
+/// the server accepts it and the response is never delivered. Either way the caller hangs until
+/// the composer is stopped, as a killed app would.
+private final class InterruptingTransport: HTTPTransport {
+  enum Mode: Sendable { case dropRequest, dropResponse }
+  private let base = URLSessionHTTPTransport()
+  private let mode: Mode
+  private let reached = LockedCounter()
+  init(_ mode: Mode) { self.mode = mode }
+  var interrupted: Int { reached.value }
+
+  func send(_ request: URLRequest) async throws -> HTTPResponse {
+    guard request.httpMethod == "POST", request.url?.path.hasSuffix("/api/v4/posts") == true else {
+      return try await base.send(request)
+    }
+    if mode == .dropResponse { _ = try await base.send(request) }
+    reached.increment()
+    try await Task.sleep(for: .seconds(3600))
+    throw CancellationError()
+  }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+  private let lock = NSLock()
+  private var count = 0
+  var value: Int { lock.withLock { count } }
+  func increment() { lock.withLock { count += 1 } }
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MATTERMAC_LOCAL_INTEGRATION"] == "1"))
+@MainActor func localComposeTerminationAroundServerAcceptance() async throws {
+  let env = ProcessInfo.processInfo.environment
+  guard let login = env["MATTERMOST_TEST_USERNAME"] ?? env["MATTERMOST_TEST_EMAIL"],
+    let password = env["MATTERMOST_TEST_PASSWORD"]
+  else { throw LocalServerTestError.missingCredentials }
+  let code =
+    try env["MATTERMOST_TEST_TOTP_SECRET"].map(localTestCode) ?? env["MATTERMOST_TEST_MFA_CODE"]
+    ?? ""
+  let server = try MattermostServer("http://127.0.0.1:8065", allowInsecureLocalhost: true)
+  let api = try MattermostAPIClient(server: server)
+  let issued = try await api.login(
+    LoginCredentials(loginID: login, password: password, mfaCode: code))
+  var root = URL(fileURLWithPath: #filePath)
+  for _ in 0..<5 { root.deleteLastPathComponent() }
+  root.append(path: "tmp/termination-tests/\(UUID().uuidString)")
+  let credential = SessionCredential(server: server, userID: issued.user.id, token: issued.token)
+  let account = SessionAccount(serverAddress: credential.serverAddress, userID: issued.user.id)
+  var channelID: String?
+  func cleanup() async {
+    if let channelID, let url = try? server.url(path: ["channels", channelID], query: []) {
+      var request = URLRequest(url: url)
+      request.httpMethod = "DELETE"
+      request.setValue("Bearer " + issued.token.value, forHTTPHeaderField: "Authorization")
+      _ = try? await URLSessionHTTPTransport().send(request)
+    }
+    try? await api.logout(token: issued.token)
+    try? FileManager.default.removeItem(at: root)
+  }
+  /// A fresh storage, API client and composer over the same files: what a relaunch constructs.
+  func launch(_ transport: any HTTPTransport) async throws -> (
+    MessageComposition, AccountPersistence
+  ) {
+    let storage = AccountPersistence(root: root)
+    try await storage.reconcile(for: account)
+    let client = try MattermostAPIClient(server: server, transport: transport)
+    let composer = MessageComposition(storage: storage)
+    composer.start(client: client, credential: credential, publish: { _, _ in }, expire: {})
+    await composer.selectChannel(try #require(channelID))
+    return (composer, storage)
+  }
+  func serverPosts(matching text: String) async throws -> [MattermostPost] {
+    let page = try await api.channelPosts(
+      channelID: try #require(channelID), token: issued.token)
+    return page.posts.values.filter { $0.message == text && $0.deleteAt == 0 }
+  }
+  do {
+    let team = try #require(try await api.teams(token: issued.token).first)
+    var request = URLRequest(url: try server.url(path: ["channels"], query: []))
+    request.httpMethod = "POST"
+    request.setValue("Bearer " + issued.token.value, forHTTPHeaderField: "Authorization")
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.httpBody = try JSONSerialization.data(withJSONObject: [
+      "team_id": team.id, "name": "mattermac-phase20-" + UUID().uuidString.lowercased(),
+      "display_name": "Mattermac synthetic termination acceptance", "type": "P",
+    ])
+    let created = try await URLSessionHTTPTransport().send(request)
+    guard created.response.statusCode == 201 else { throw LocalServerTestError.acceptanceFailed }
+    channelID = try JSONDecoder().decode(MattermostChannel.self, from: created.data).id
+
+    // Termination before the server accepts: nothing on the server, content survives, and the
+    // relaunch never resubmits on its own.
+    let before = "Phase 20 killed before acceptance"
+    let (doomed, _) = try await launch(InterruptingTransport(.dropRequest))
+    doomed.updateText(before)
+    let doomedTransport = Task { await doomed.send() }
+    for _ in 0..<100 where doomed.pending.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+    doomed.stop()  // process death: no graceful state transition is persisted
+    doomedTransport.cancel()
+    let (relaunched, _) = try await launch(URLSessionHTTPTransport())
+    let record = try #require(relaunched.pending.first { $0.message == before })
+    #expect(record.state == .outcomeUnknown)
+    await relaunched.reconcile()
+    #expect(try await serverPosts(matching: before).isEmpty)
+    #expect(relaunched.pending.first { $0.id == record.id }?.state == .outcomeUnknown)
+    await relaunched.retry(record.id, acknowledgeDuplicateRisk: true)
+    let resent = try await serverPosts(matching: before)
+    #expect(resent.count == 1)
+    #expect(resent.first?.props?.clientID == record.id.uuidString)
+    relaunched.stop()
+
+    // Termination after the server accepts but before the client hears: relaunch reconciles
+    // against the server and must not create a second post.
+    let after = "Phase 20 killed after acceptance"
+    let (lost, lostStorage) = try await launch(InterruptingTransport(.dropResponse))
+    lost.updateText(after)
+    let lostTransport = Task { await lost.send() }
+    for _ in 0..<100 where lost.pending.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+    for _ in 0..<100 {
+      if try await !serverPosts(matching: after).isEmpty { break }
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    lost.stop()
+    lostTransport.cancel()
+    #expect(try await serverPosts(matching: after).count == 1)
+    // The record was persisted as `sending` before transmission and survived the kill.
+    let persisted = try await lostStorage.outgoingMessages(
+      channelID: try #require(channelID), rootID: "")
+    let uncertain = try #require(persisted.first { $0.message == after })
+    #expect(uncertain.state == .sending)
+    // Selecting the channel on relaunch reconciles the uncertain record against the server.
+    let (survivor, _) = try await launch(URLSessionHTTPTransport())
+    #expect(survivor.pending.first { $0.id == uncertain.id } == nil)
+    let confirmed = try await serverPosts(matching: after)
+    #expect(confirmed.count == 1)
+    #expect(confirmed.first?.props?.clientID == uncertain.id.uuidString)
+    survivor.stop()
+    let (clean, _) = try await launch(URLSessionHTTPTransport())
+    #expect(clean.pending.isEmpty)
+    clean.stop()
+  } catch {
+    await cleanup()
+    throw error
+  }
+  await cleanup()
+}

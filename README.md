@@ -168,6 +168,8 @@ formatter, describe your changes, and include screenshots for UI changes.
 - [Direct messages](docs/direct-messages.md): finding people, groups, presence and unread counts.
 - [Read state](docs/read-state.md): read acknowledgements, unread counts and muted channels.
 - [Message formatting](docs/message-formatting.md): Markdown, code highlighting and emoji support.
+- [Distribution](docs/distribution.md): release builds, install, permissions, versioning and rollback.
+- [Changelog](CHANGELOG.md): release history.
 
 ## License
 

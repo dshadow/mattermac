@@ -60,7 +60,11 @@ private func cacheAt(_ url: URL, version: Int = 2) async throws -> CacheReposito
   try await cache.replaceChannels([cachedChannel()])
   for batch in 0..<3 {
     let posts = (0..<200).map { cachedPost(String(format: "%04d", batch * 200 + $0)) }
-    try await cache.importPosts(posts, channelID: "channel")
+    for page in stride(from: 0, to: posts.count, by: 150) {
+      try await cache.importPosts(
+        Array(posts[page..<min(page + 150, posts.count)]), channelID: "channel",
+        updateChannelWindow: false)
+    }
   }
   var ids: [String] = []
   var cursor: PostCursor?
@@ -343,4 +347,46 @@ private func cacheAt(_ url: URL, version: Int = 2) async throws -> CacheReposito
   try await files.close()
   #expect(FileManager.default.fileExists(atPath: exported.path))
   await #expect(throws: PersistenceError.self) { try await files.put(Data(), id: "late") }
+}
+
+@Test func backgroundSaveIsVisibleToLaterContextsAndRolledBackWorkIsNot() async throws {
+  let cache = try await cacheAt(storageDirectory())
+  try await cache.replaceChannels([cachedChannel()])
+  try await cache.importPosts([cachedPost("one", revision: 1)], channelID: "channel")
+  try await cache.importPosts([cachedPost("one", revision: 2)], channelID: "channel")
+  #expect(try await cache.post(id: "one")?.updateAt == 2)
+  await #expect(throws: PersistenceError.self) {
+    try await cache.persistence.transaction { context, _ in
+      try Records.put(
+        context, kind: "post", id: "one", value: cachedPost("one", revision: 9),
+        channel: "channel", revision: 9, now: Date())
+      throw PersistenceError.invalidData
+    } as Void
+  }
+  #expect(try await cache.post(id: "one")?.updateAt == 2)
+  try await cache.persistence.close(removeFiles: true)
+}
+
+@Test func batchDeleteReconcilesObjectsAlreadyLoadedInLiveContext() async throws {
+  let cache = try await cacheAt(storageDirectory())
+  try await cache.replaceChannels([cachedChannel()])
+  let posts = (0..<450).map { cachedPost("post-\($0)") }
+  for page in stride(from: 0, to: posts.count, by: 150) {
+    try await cache.importPosts(
+      Array(posts[page..<min(page + 150, posts.count)]), channelID: "channel",
+      updateChannelWindow: false)
+  }
+  let outcome = try await cache.persistence.transaction { context, _ in
+    let predicate = NSPredicate(format: "kind == %@", "post")
+    // Register objects in the live context before the batch delete bypasses it.
+    let loaded = try Records.fetch(context, predicate: predicate, limit: 450)
+    try Records.delete(context, predicate: predicate)
+    let remaining = try Records.fetch(context, predicate: predicate, limit: 450)
+    let live = loaded.filter { !$0.isDeleted && $0.managedObjectContext != nil }.count
+    return [loaded.count, remaining.count, live]
+  }
+  #expect(outcome == [450, 0, 0])
+  #expect(try await cache.post(id: "post-0") == nil)
+  #expect(try await cache.persistence.usage().records >= 1)
+  try await cache.persistence.close(removeFiles: true)
 }

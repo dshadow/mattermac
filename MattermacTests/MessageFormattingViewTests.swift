@@ -79,11 +79,14 @@ private let formattingFixture = """
       window.contentView = host
       window.setContentSize(NSSize(width: width, height: 1_200))
       window.orderFront(nil)
-      try await Task.sleep(for: .milliseconds(200))
-      host.layoutSubtreeIfNeeded()
-      #expect(host.fittingSize.height > 300)
       let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-      host.cacheDisplay(in: host.bounds, to: bitmap)
+      for _ in 0..<20 {
+        try await Task.sleep(for: .milliseconds(100))
+        host.layoutSubtreeIfNeeded()
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        if containsFixtureEmoji(bitmap) { break }
+      }
+      #expect(host.fittingSize.height > 300)
       #expect(bitmap.pixelsWide > 0)
       #expect(containsFixtureEmoji(bitmap))
       // Optional local evidence, never captures account content.
@@ -98,14 +101,21 @@ private let formattingFixture = """
   }
 }
 
+/// The fixture is sRGB, but the cached bitmap stores display-profile values (for example P3), and
+/// `colorAt` tags them with a generic space. Compare raw components with the fixture color
+/// converted into the bitmap's own profile.
 @MainActor private func containsFixtureEmoji(_ bitmap: NSBitmapImageRep) -> Bool {
+  let fixture = NSColor(srgbRed: 0.1, green: 0.7, blue: 0.6, alpha: 1)
+  guard let expected = fixture.usingColorSpace(bitmap.colorSpace) else { return false }
   var matches = 0
   for x in stride(from: 0, to: bitmap.pixelsWide, by: 6) {
     for y in stride(from: 0, to: bitmap.pixelsHigh, by: 6) {
-      guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
-      if abs(color.redComponent - 0.1) < 0.06,
-        abs(color.greenComponent - 0.7) < 0.06,
-        abs(color.blueComponent - 0.6) < 0.06
+      guard let color = bitmap.colorAt(x: x, y: y), color.numberOfComponents >= 3 else {
+        continue
+      }
+      if abs(color.redComponent - expected.redComponent) < 0.06,
+        abs(color.greenComponent - expected.greenComponent) < 0.06,
+        abs(color.blueComponent - expected.blueComponent) < 0.06
       {
         matches += 1
         if matches >= 8 { return true }
@@ -174,10 +184,13 @@ private let formattingFixture = """
     host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
     window.contentView = host
     window.orderFront(nil)
-    try await Task.sleep(for: .milliseconds(200))
-    host.layoutSubtreeIfNeeded()
     let result = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-    host.cacheDisplay(in: host.bounds, to: result)
+    for _ in 0..<20 {
+      try await Task.sleep(for: .milliseconds(100))
+      host.layoutSubtreeIfNeeded()
+      host.cacheDisplay(in: host.bounds, to: result)
+      if containsFixtureEmoji(result) { break }
+    }
     #expect(containsFixtureEmoji(result))
     if ProcessInfo.processInfo.environment["MATTERMAC_REACTIONS_SNAPSHOT"] == "1" {
       let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()

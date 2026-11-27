@@ -24,8 +24,15 @@ if [[ "$ready" != true ]]; then
   exit 1
 fi
 export MATTERMAC_LOCAL_INTEGRATION=1
-rtk proxy swift test --package-path Packages/MattermacCore --scratch-path tmp/PackageBuild \
-  -Xswiftc -warnings-as-errors --filter localComposeAuthenticationAndRealtime
+# Each test logs in with a TOTP code; the server rejects replay within one 30 s step, so run them
+# one at a time and let each later login (including the hosted tests) wait for the next step.
+for name in localComposeAuthenticationAndRealtime \
+  localComposeSessionExpirationAndReauthentication \
+  localComposeTerminationAroundServerAcceptance; do
+  rtk proxy swift test --package-path Packages/MattermacCore --scratch-path tmp/PackageBuild \
+    -Xswiftc -warnings-as-errors --filter "$name"
+  rtk proxy sleep 31
+done
 # Xcode forwards TEST_RUNNER_ variables to the hosted test process without the prefix.
 export TEST_RUNNER_MATTERMAC_LOCAL_INTEGRATION=1
 rtk proxy xcodebuild -quiet -project Mattermac.xcodeproj -scheme Mattermac \

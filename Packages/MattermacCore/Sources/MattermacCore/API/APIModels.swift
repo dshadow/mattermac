@@ -178,6 +178,19 @@ public struct ChannelPosts: Decodable, Sendable, Equatable {
 
   /// Dictionary iteration does not preserve the server's timeline order.
   public var orderedPosts: [MattermostPost] { order.compactMap { posts[$0] } }
+
+  /// A full page's `posts` also carries roots of its replies, beyond `per_page`. Those roots
+  /// are older than the page, so the newest `limit` channel posts are exactly the page itself.
+  func latestWindow(channelID: String, limit: Int) -> ChannelPosts {
+    let kept = posts.values.filter { $0.channelID == channelID }
+      .sorted { ($0.createAt, $0.id) > ($1.createAt, $1.id) }
+      .prefix(limit)
+    guard kept.count < posts.count else { return self }
+    let ids = Set(kept.map(\.id))
+    return ChannelPosts(
+      order: order.filter { ids.contains($0) },
+      posts: Dictionary(uniqueKeysWithValues: kept.map { ($0.id, $0) }))
+  }
 }
 
 public struct CreatePost: Encodable, Sendable {

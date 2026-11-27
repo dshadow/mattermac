@@ -5,18 +5,22 @@ import Testing
 
 @testable import MattermacCore
 
-private func postJSON(_ id: String = "post1", revision: Int = 10, deleted: Int = 0) -> String {
+private func postJSON(
+  _ id: String = "post1", revision: Int = 10, deleted: Int = 0, channel: String = "channel1"
+) -> String {
   """
-  {"id":"\(id)","user_id":"other","channel_id":"channel1","root_id":"",
+  {"id":"\(id)","user_id":"other","channel_id":"\(channel)","root_id":"",
   "message":"revision \(revision)","create_at":1,"update_at":\(revision),"delete_at":\(deleted),"has_reactions":false}
   """
 }
 
 private func eventBytes(
-  _ name: String, seq: Int = 0, data: [String: String] = [:], channel: String = "channel1"
+  _ name: String, seq: Int = 0, data: [String: Any] = [:], channel: String = "channel1",
+  broadcastUser: String = "", broadcastTeam: String = ""
 ) throws -> Data {
   try JSONSerialization.data(withJSONObject: [
-    "event": name, "seq": seq, "data": data, "broadcast": ["channel_id": channel],
+    "event": name, "seq": seq, "data": data,
+    "broadcast": ["channel_id": channel, "user_id": broadcastUser, "team_id": broadcastTeam],
   ])
 }
 
@@ -39,6 +43,8 @@ private final class TestSocket: WebSocketConnection {
     var waiter: CheckedContinuation<Data, any Error>?
     var closed = false
     var sent: [Data] = []
+    var pingFails = false
+    var pings = 0
   }
   let storage = Mutex(State())
 
@@ -70,7 +76,15 @@ private final class TestSocket: WebSocketConnection {
   }
 
   func send(_ data: Data) async throws { storage.withLock { $0.sent.append(data) } }
-  func ping() async throws {}
+  func ping() async throws {
+    let fails = storage.withLock { state in
+      state.pings += 1
+      return state.pingFails
+    }
+    if fails { throw WebSocketFailure.disconnected }
+  }
+  func failPings() { storage.withLock { $0.pingFails = true } }
+  var pings: Int { storage.withLock { $0.pings } }
   func cancel() {
     let waiter = storage.withLock { state in
       state.closed = true
@@ -123,6 +137,18 @@ private actor RealtimeHTTP: HTTPTransport {
   var forbidden = false
   var mentions = 2
   var membershipRequests = 0
+  var teamRequests = 0
+  var secondChannel = false
+  var channel2Requests = 0
+  var channel2Failure: APIError?
+  var delayChannel2 = false
+  func useSecondChannel(failure: APIError? = nil, delay: Bool = false) {
+    secondChannel = true
+    channel2Failure = failure
+    delayChannel2 = delay
+  }
+  var userRequests = 0
+  var requestedUserIDs: [[String]] = []
   var viewedChannels: [String] = []
   var viewFailure: APIError?
   func failViews(_ error: APIError?) { viewFailure = error }
@@ -173,6 +199,7 @@ private actor RealtimeHTTP: HTTPTransport {
     } else if path.hasSuffix("/users/logout") {
       json = "{}"
     } else if path.hasSuffix("/teams") {
+      teamRequests += 1
       json =
         teamlessDirectMessages
         ? "[]"
@@ -183,7 +210,9 @@ private actor RealtimeHTTP: HTTPTransport {
         ? "[]"
         : teamlessDirectMessages
           ? #"[{"id":"channel1","team_id":"","name":"user1__other","display_name":"","type":"D","total_msg_count":10,"last_post_at":100}]"#
-          : #"[{"id":"channel1","team_id":"team1","name":"test","display_name":"Test","type":"O"}]"#
+          : secondChannel
+            ? #"[{"id":"channel1","team_id":"team1","name":"test","display_name":"Test","type":"O"},{"id":"channel2","team_id":"team1","name":"zeta","display_name":"Zeta","type":"O"}]"#
+            : #"[{"id":"channel1","team_id":"team1","name":"test","display_name":"Test","type":"O"}]"#
     } else if path.hasSuffix("/members/me") {
       json = #"{"channel_id":"channel1","msg_count":8,"mention_count":1}"#
     } else if path.hasSuffix("/status/ids") {
@@ -195,6 +224,12 @@ private actor RealtimeHTTP: HTTPTransport {
     } else if path.hasSuffix("/reactions") {
       reactionRequests += 1
       json = "[" + reactions.joined(separator: ",") + "]"
+    } else if path.hasSuffix("/channels/channel2/posts") {
+      channel2Requests += 1
+      if let channel2Failure { throw channel2Failure }
+      if delayChannel2 { try? await Task.sleep(for: .milliseconds(100)) }
+      json =
+        "{\"order\":[\"c2post\"],\"posts\":{\"c2post\":\(postJSON("c2post", channel: "channel2"))}}"
     } else if path.hasSuffix("/posts") {
       let history = request.url?.query?.contains("before=") == true
       if history {
@@ -210,7 +245,15 @@ private actor RealtimeHTTP: HTTPTransport {
       let entries = zip(objects, source).map { "\"\($0.0.id)\":\($0.1)" }.joined(separator: ",")
       json = "{\"order\":[],\"posts\":{\(entries)}}"
     } else if path.hasSuffix("/users/ids") {
-      json = #"[{"id":"other","username":"synthetic"}]"#
+      userRequests += 1
+      let ids = try JSONDecoder().decode([String].self, from: request.httpBody ?? Data("[]".utf8))
+      requestedUserIDs.append(ids)
+      json =
+        "["
+        + ids.map { id in
+          let name = id == "other" ? "synthetic" : "user-\(id)"
+          return "{\"id\":\"\(id)\",\"username\":\"\(name)\"}"
+        }.joined(separator: ",") + "]"
     } else if path.hasSuffix("/image") {
       json = "synthetic-image"
     } else {
@@ -337,6 +380,15 @@ func dismissingChannelRemovesSelectionAndSurvivesReconnect(direct: Bool) async t
 @MainActor private func eventually(_ condition: () -> Bool) async throws {
   for _ in 0..<200 {
     if condition() { return }
+    try await Task.sleep(for: .milliseconds(10))
+  }
+  Issue.record("Condition did not become true within two seconds")
+  throw WebSocketFailure.timedOut
+}
+
+@MainActor private func eventuallyAsync(_ condition: () async -> Bool) async throws {
+  for _ in 0..<200 {
+    if await condition() { return }
     try await Task.sleep(for: .milliseconds(10))
   }
   Issue.record("Condition did not become true within two seconds")
@@ -709,7 +761,10 @@ private struct OfflineCacheHTTP: HTTPTransport {
   session.start(credential: credential, unauthorized: {})
   try await eventually { session.state == .connected }
   await http.deny()
-  socket.push(try eventBytes("user_removed", seq: 1))
+  socket.push(
+    try eventBytes(
+      "user_removed", seq: 1, data: ["channel_id": "channel1", "remover_id": "admin"],
+      channel: "", broadcastUser: "user1"))
   try await eventually { session.state == .reconnecting }
   #expect(session.synchronization.posts.isEmpty)
   #expect(session.synchronization.channels.isEmpty)
@@ -719,6 +774,269 @@ private struct OfflineCacheHTTP: HTTPTransport {
   #expect(try await cache.post(id: "post1") == nil)
   session.stop()
   try await storage.clear(for: account)
+}
+
+@Test(arguments: [
+  ("user_removed", ["user_id": "user1", "remover_id": "admin"]),
+  ("leave_team", ["user_id": "user1", "team_id": "team1"]),
+  ("channel_deleted", ["channel_id": "channel1", "delete_at": "5"]),
+])
+@MainActor func eventsTargetingCurrentAccountStillInvalidatePermissions(
+  name: String, data: [String: String]
+) async throws {
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let session = realtime(sockets: TestSocketTransport([socket]), http: RealtimeHTTP())
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.state == .connected }
+  await session.loadAuthor("other")
+  socket.push(try eventBytes(name, seq: 1, data: data))
+  try await eventually { session.state == .reconnecting }
+  #expect(socket.closed)
+  #expect(session.authors.isEmpty)
+}
+
+@Test @MainActor func otherUsersMembershipAndMetadataEventsKeepConnection() async throws {
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let http = RealtimeHTTP()
+  let transport = TestSocketTransport([socket])
+  let session = realtime(sockets: transport, http: http)
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.state == .connected }
+  await session.loadAuthor("other")
+  let membershipBefore = await http.membershipRequests
+  let events: [(String, [String: Any], String)] = [
+    ("user_removed", ["user_id": "other", "remover_id": "admin"], "channel1"),
+    ("user_added", ["user_id": "other", "team_id": "team1"], "channel1"),
+    ("leave_team", ["user_id": "other", "team_id": "team1"], ""),
+    ("channel_deleted", ["channel_id": "elsewhere", "delete_at": 5], ""),
+    ("channel_created", ["channel_id": "elsewhere", "team_id": "team1"], ""),
+    ("channel_updated", ["channel": "{}"], "channel1"),
+    ("channel_member_updated", ["channelMember": "{}"], ""),
+    ("added_to_team", ["team_id": "team2", "user_id": "other"], ""),
+    ("update_team", ["team": "{}"], ""),
+  ]
+  for (offset, event) in events.enumerated() {
+    socket.push(try eventBytes(event.0, seq: offset + 1, data: event.1, channel: event.2))
+  }
+  socket.push(
+    try eventBytes("posted", seq: events.count + 1, data: ["post": postJSON("after")]))
+  try await eventually { session.synchronization.posts.contains { $0.id == "after" } }
+  try await eventuallyAsync { await http.membershipRequests > membershipBefore }
+  #expect(!socket.closed)
+  #expect(transport.requests.count == 1)
+  #expect(session.state == .connected)
+  #expect(session.authors["other"]?.username == "synthetic")
+  #expect(session.synchronization.channels.map(\.id) == ["channel1"])
+}
+
+@Test @MainActor func navigationRefreshReloadsTeams() async throws {
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let http = RealtimeHTTP()
+  let session = realtime(sockets: TestSocketTransport([socket]), http: http)
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.state == .connected }
+  try await eventually { !session.isLoadingNavigation }
+  try await eventuallyAsync { await http.teamRequests >= 1 }
+  let before = await http.teamRequests
+  socket.push(try eventBytes("update_team", seq: 1, data: ["team": "{}"], channel: ""))
+  try await eventuallyAsync { await http.teamRequests > before }
+}
+
+@Test @MainActor func userUpdatedEvictsOnlyThatAuthor() async throws {
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let http = RealtimeHTTP()
+  let session = realtime(sockets: TestSocketTransport([socket]), http: http)
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.state == .connected }
+  await session.loadAuthor("other")
+  await session.loadAuthor("third")
+  socket.push(
+    try eventBytes(
+      "user_updated", seq: 1, data: ["user": ["id": "third", "username": "renamed"]],
+      channel: ""))
+  try await eventually { session.authors["third"] == nil }
+  #expect(session.authors["other"]?.username == "synthetic")
+  #expect(session.avatars["other"] != nil)
+  await session.loadAuthor("third")
+  #expect(session.authors["third"]?.username == "user-third")
+}
+
+@Test @MainActor func concurrentAuthorLoadsShareOneBatchedRequest() async throws {
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let http = RealtimeHTTP()
+  let session = realtime(sockets: TestSocketTransport([socket]), http: http)
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.state == .connected }
+  try await eventually { !session.isLoadingNavigation }
+  let before = await http.userRequests
+  let ids = (0..<150).map { "author\($0)" }
+  await withTaskGroup(of: Void.self) { group in
+    for id in ids { group.addTask { await session.loadAuthor(id) } }
+  }
+  #expect(await http.userRequests - before == 1)
+  #expect(ids.allSatisfy { session.authors[$0] != nil })
+  #expect(ids.allSatisfy { session.avatars[$0] != nil })
+}
+
+/// Mattermost adds roots of replies to a full page's `posts` map, beyond `per_page`.
+@Test @MainActor func fullPageWithReplyRootsConnectsWithPersistentCache() async throws {
+  var root = URL(fileURLWithPath: #filePath)
+  for _ in 0..<5 { root.deleteLastPathComponent() }
+  root.appendPathComponent("tmp/realtime-full-page/\(UUID().uuidString)")
+  let storage = AccountPersistence(root: root)
+  let credential = try realtimeCredential()
+  let account = SessionAccount(serverAddress: credential.serverAddress, userID: credential.userID)
+  try await storage.reconcile(for: account)
+  let http = RealtimeHTTP()
+  let rootPost = """
+    {"id":"oldroot","user_id":"other","channel_id":"channel1","root_id":"",
+    "message":"root","create_at":1,"update_at":1,"delete_at":0,"has_reactions":false}
+    """
+  let replies = (0..<200).map { index in
+    """
+    {"id":"reply\(1000 + index)","user_id":"other","channel_id":"channel1","root_id":"oldroot",
+    "message":"reply","create_at":\(100 + index),"update_at":\(100 + index),"delete_at":0,
+    "has_reactions":false}
+    """
+  }
+  await http.setPosts([rootPost] + replies)
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let session = realtime(sockets: TestSocketTransport([socket]), http: http, storage: storage)
+  session.start(credential: credential, unauthorized: {})
+  try await eventually { session.state == .connected }
+  #expect(session.synchronization.posts.count == 200)
+  #expect(!session.synchronization.posts.contains { $0.id == "oldroot" })
+  #expect(!socket.closed)
+  session.stop()
+  try await storage.clear(for: account)
+}
+
+@Test @MainActor func switchingChannelsKeepsSocketAndLoadsSelectedHistory() async throws {
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let http = RealtimeHTTP()
+  await http.useSecondChannel()
+  let transport = TestSocketTransport([socket])
+  let session = realtime(sockets: transport, http: http)
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually {
+    session.state == .connected && session.synchronization.channels.count == 2
+  }
+  #expect(session.synchronization.selectedChannelID == "channel1")
+  #expect(session.synchronization.posts.map(\.id) == ["post1"])
+  let identityBefore = await http.identityRequests
+  session.selectChannel("channel2")
+  try await eventually {
+    !session.isLoadingChannel && session.synchronization.posts.map(\.id) == ["c2post"]
+  }
+  #expect(session.state == .connected)
+  #expect(!socket.closed)
+  #expect(transport.requests.count == 1)
+  #expect(await http.identityRequests == identityBefore)
+  #expect(session.synchronization.checkpoint != nil)
+  #expect(session.readReceipt?.channelID == "channel2")
+  // Live events keep flowing on the same socket for the newly selected channel.
+  socket.push(
+    try eventBytes(
+      "posted", seq: 1, data: ["post": postJSON("c2live", channel: "channel2")],
+      channel: "channel2"))
+  try await eventually { session.synchronization.posts.contains { $0.id == "c2live" } }
+  session.selectChannel("channel1")
+  try await eventually {
+    !session.isLoadingChannel && session.synchronization.posts.map(\.id) == ["post1"]
+  }
+  #expect(transport.requests.count == 1)
+}
+
+@Test @MainActor func rapidChannelSwitchingKeepsOnlyLatestSelection() async throws {
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let http = RealtimeHTTP()
+  await http.useSecondChannel(delay: true)
+  let transport = TestSocketTransport([socket])
+  let session = realtime(sockets: transport, http: http)
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually {
+    session.state == .connected && session.synchronization.channels.count == 2
+  }
+  session.selectChannel("channel2")
+  session.selectChannel("channel1")
+  try await Task.sleep(for: .milliseconds(200))
+  #expect(!session.isLoadingChannel)
+  #expect(session.synchronization.selectedChannelID == "channel1")
+  #expect(session.synchronization.posts.map(\.id) == ["post1"])
+  #expect(session.state == .connected)
+  #expect(transport.requests.count == 1)
+}
+
+@Test @MainActor func failedChannelSwitchFallsBackToFullRecovery() async throws {
+  let first = TestSocket()
+  first.push(try eventBytes("hello"))
+  let next = TestSocket()
+  next.push(try eventBytes("hello"))
+  let http = RealtimeHTTP()
+  await http.useSecondChannel(failure: .offline)
+  let transport = TestSocketTransport([first, next])
+  let session = realtime(sockets: transport, http: http)
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually {
+    session.state == .connected && session.synchronization.channels.count == 2
+  }
+  session.selectChannel("channel2")
+  try await eventually { transport.requests.count >= 2 }
+  #expect(first.closed)
+  #expect(session.synchronization.selectedChannelID == "channel2")
+}
+
+@Test @MainActor func unchangedNetworkPathProbesSocketInsteadOfRedialing() async throws {
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let transport = TestSocketTransport([socket])
+  let session = realtime(sockets: transport, http: RealtimeHTTP())
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  // A path update while dialing must not abandon the dial.
+  session.networkChanged(available: true)
+  try await eventually { session.state == .connected }
+  #expect(transport.requests.count == 1)
+  for _ in 0..<5 { session.networkChanged(available: true) }
+  try await eventually { socket.pings >= 1 }
+  try await Task.sleep(for: .milliseconds(50))
+  #expect(session.state == .connected)
+  #expect(!socket.closed)
+  #expect(transport.requests.count == 1)
+  #expect(session.synchronization.posts.map(\.id) == ["post1"])
+}
+
+@Test @MainActor func failedNetworkProbeReconnects() async throws {
+  let first = TestSocket()
+  first.push(try eventBytes("hello"))
+  let next = TestSocket()
+  next.push(try eventBytes("hello"))
+  let transport = TestSocketTransport([first, next])
+  let session = realtime(sockets: transport, http: RealtimeHTTP())
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.state == .connected }
+  first.failPings()
+  session.networkChanged(available: true)
+  try await eventually { transport.requests.count == 2 }
+  #expect(first.closed)
+  try await eventually { session.state == .connected }
 }
 
 @Test func websocketURLPreservesDeploymentSubpathAndRequiresTLS() throws {
@@ -943,7 +1261,7 @@ private struct OfflineCacheHTTP: HTTPTransport {
   session.networkChanged(available: true)
   try await eventually { session.state == .connected }
   await http.expire()
-  session.networkChanged(available: true)
+  session.retry()
   try await eventually { expired }
   #expect(second.closed)
   #expect(transport.requests.count == 2)
@@ -1040,7 +1358,7 @@ private actor DelayedIdentityHTTP: HTTPTransport {
   await auth.restore()
   try await eventually { live.state == .connected }
   await http.expire()
-  live.networkChanged(available: true)
+  live.retry()
   try await eventually { auth.phase == .reauthenticationRequired }
   #expect(first.closed)
   #expect(live.synchronization.posts.isEmpty)
@@ -1075,7 +1393,7 @@ private actor DelayedIdentityHTTP: HTTPTransport {
   try await eventually { session.state == .connected }
   #expect(session.synchronization.reactions.count == 1)
   await http.setReactions([])
-  session.networkChanged(available: true)
+  session.retry()
   try await eventually { session.state == .connected }
   #expect(session.synchronization.reactions.isEmpty)
   #expect(await http.reactionRequests == 2)

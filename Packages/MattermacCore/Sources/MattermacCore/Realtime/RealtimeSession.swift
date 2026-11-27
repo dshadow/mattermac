@@ -40,6 +40,11 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   private var pendingReads: Set<ReadReceipt> = []
   public private(set) var isLoadingNavigation = false
   public private(set) var isLoadingHistory = false
+  /// True while a channel switch on the live socket loads the selected channel's window.
+  public private(set) var isLoadingChannel = false
+  private var channelWorker: Task<Void, Never>?
+  private var channelTaskID: UUID?
+  private var probeWorker: Task<Void, Never>?
   public private(set) var hasOlderMessages = true
   public private(set) var historyMessage: String?
   public private(set) var authors: [String: MattermostUser] = [:]
@@ -53,7 +58,12 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   private var historyPermissionDenied = false
   private var authorRequests: Set<String> = []
   private var authorOrder: [String] = []
+  private var avatarOrder: [String] = []
+  private var authorQueue: [String] = []
+  private var authorBatch: Task<Void, Never>?
   private var authorGeneration = UUID()
+  private var failurePhase: String?
+  private var lastEventName: String?
 
   private let transport: any WebSocketTransport
   private let authentication: WebSocketAuthentication
@@ -159,7 +169,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
           channels.append(channel)
           self.synchronization.setChannels(channels)
           self.synchronization.selectChannel(channel.id)
-          self.restart()
+          self.restart(reason: "open-conversation")
         },
         expire: { [weak self] in
           guard let self else { return }
@@ -200,7 +210,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
           self?.socket?.cancel()
         })
     }
-    restart()
+    restart(reason: "start")
   }
 
   public func stop() {
@@ -224,11 +234,8 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     readStateMessage = nil
     channelActionMessage = nil
     pendingChannelActions = []
-    authors = [:]
-    avatars = [:]
+    resetAuthors()
     clearTeamIcons()
-    authorRequests = []
-    authorOrder = []
   }
 
   public func selectChannel(_ id: String) {
@@ -237,10 +244,15 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     else { return }
     search.closeContext()
     synchronization.selectChannel(id)
-    restart()
+    // The socket is account-wide; only the selected window changes.
+    guard [.connected, .synchronizing].contains(state), socket != nil, let credential else {
+      restart(reason: "select-offline")
+      return
+    }
+    loadSelectedChannel(credential)
   }
 
-  public func retry() { restart() }
+  public func retry() { restart(reason: "retry") }
 
   /// Publish removal only after the server accepts it; failures leave the row available to retry.
   public func dismissChannel(_ id: String) async {
@@ -280,7 +292,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       }
       guard isCurrent(current) else { return }
       // Cancel in-flight navigation snapshots and reconcile membership/visibility authoritatively.
-      restart()
+      restart(reason: "dismiss-channel")
     } catch {
       guard isCurrent(current) else { return }
       if error as? APIError == .unauthorized {
@@ -341,7 +353,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
 
   public func showRecentMessages() {
     synchronization.resetWindow()
-    restart()
+    restart(reason: "show-recent")
   }
 
   public func loadOlderMessages() {
@@ -445,38 +457,62 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   }
 
   /// Called by visible rows only. No avatar disk cache or third-party image requests.
+  /// Rows request authors concurrently; requests coalesce into `users/ids` batches.
   public func loadAuthor(_ id: String) async {
     let current = runID
     let generation = authorGeneration
-    while authorRequests.count >= 4 {
-      do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
-      guard isCurrent(current), generation == authorGeneration else { return }
+    guard !id.isEmpty, authors[id] == nil, credential != nil, isCurrent(current) else { return }
+    if !authorRequests.contains(id) {
+      authorRequests.insert(id)
+      authorQueue.append(id)
     }
-    guard !id.isEmpty, authors[id] == nil, !authorRequests.contains(id),
-      let credential, isCurrent(current)
-    else { return }
-    authorRequests.insert(id)
-    defer { if current == runID, generation == authorGeneration { authorRequests.remove(id) } }
+    while authorRequests.contains(id), current == runID, generation == authorGeneration {
+      let batch = authorBatch ?? startAuthorBatch(current: current, generation: generation)
+      await batch.value
+      if Task.isCancelled { return }
+    }
+  }
+
+  private func startAuthorBatch(current: UUID, generation: UUID) -> Task<Void, Never> {
+    let task = Task { [weak self] () -> Void in
+      guard let self else { return }
+      await drainAuthors(current: current, generation: generation)
+    }
+    authorBatch = task
+    return task
+  }
+
+  private func drainAuthors(current: UUID, generation: UUID) async {
+    defer {
+      if generation == authorGeneration {
+        authorBatch = nil
+        for id in authorQueue { authorRequests.remove(id) }
+        authorQueue = []
+      }
+    }
+    // Let rows appearing in the same layout pass join the first batch.
+    await Task.yield()
+    guard let credential else { return }
     do {
       let server = try MattermostServer(
         credential.serverAddress, allowInsecureLocalhost: allowInsecureLocalhost)
       let client = try makeClient(server)
-      let users = try await client.users(ids: [id], token: credential.token)
-      guard let user = users.first(where: { $0.id == id }) else { return }
-      let avatar: Data?
-      do { avatar = try await client.avatar(userID: id, token: credential.token) } catch {
-        if error as? APIError == .unauthorized { throw error }
-        avatar = nil
+      while !authorQueue.isEmpty, isCurrent(current), generation == authorGeneration {
+        let batch = Array(authorQueue.prefix(200))
+        authorQueue.removeFirst(batch.count)
+        defer {
+          if generation == authorGeneration { for id in batch { authorRequests.remove(id) } }
+        }
+        let requested = Set(batch)
+        let users = try await fetchAuthors(batch, client: client, token: credential.token)
+          .filter { requested.contains($0.id) }
+        guard isCurrent(current), generation == authorGeneration else { return }
+        for user in users { storeAuthor(user) }
+        let loaded = try await fetchAvatars(
+          users.map(\.id), client: client, token: credential.token)
+        guard isCurrent(current), generation == authorGeneration else { return }
+        for (id, data) in loaded where authors[id] != nil { storeAvatar(id, data) }
       }
-      guard isCurrent(current), generation == authorGeneration else { return }
-      if authors.count >= 64, let oldest = authorOrder.first {
-        authorOrder.removeFirst()
-        authors[oldest] = nil
-        avatars[oldest] = nil
-      }
-      authors[id] = user
-      avatars[id] = avatar
-      authorOrder.append(id)
     } catch {
       guard isCurrent(current), generation == authorGeneration else { return }
       if error as? APIError == .unauthorized {
@@ -487,20 +523,139 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     }
   }
 
+  /// Busy servers rate-limit bursts; retry briefly instead of leaving rows unnamed.
+  private func fetchAuthors(
+    _ ids: [String], client: MattermostAPIClient, token: SessionToken
+  ) async throws -> [MattermostUser] {
+    var attempt = 0
+    while true {
+      do { return try await client.users(ids: ids, token: token) } catch {
+        let failure = error as? APIError
+        guard attempt < 2, failure != .unauthorized, failure != .forbidden,
+          failure != .invalidConfiguration, !(error is CancellationError)
+        else {
+          if failure == .unauthorized { throw error }
+          return []
+        }
+        attempt += 1
+        try await sleep(max(1, failure?.retryMinimum ?? 1) * Double(attempt))
+      }
+    }
+  }
+
+  private func fetchAvatars(
+    _ ids: [String], client: MattermostAPIClient, token: SessionToken
+  ) async throws -> [(String, Data)] {
+    try await withThrowingTaskGroup(of: (String, Data?).self) { group in
+      var iterator = ids.makeIterator()
+      func next() {
+        guard let id = iterator.next() else { return }
+        group.addTask {
+          do { return (id, try await client.avatar(userID: id, token: token)) } catch {
+            if error as? APIError == .unauthorized { throw error }
+            return (id, nil)
+          }
+        }
+      }
+      for _ in 0..<4 { next() }
+      var loaded: [(String, Data)] = []
+      while let (id, data) = try await group.next() {
+        if let data { loaded.append((id, data)) }
+        next()
+      }
+      return loaded
+    }
+  }
+
+  private static let authorCapacity = 1_000
+  private static let avatarCapacity = 200
+
+  private func storeAuthor(_ user: MattermostUser) {
+    if authors[user.id] == nil, authors.count >= Self.authorCapacity, !authorOrder.isEmpty {
+      let oldest = authorOrder.removeFirst()
+      authors[oldest] = nil
+      avatars[oldest] = nil
+      avatarOrder.removeAll { $0 == oldest }
+    }
+    authorOrder.removeAll { $0 == user.id }
+    authorOrder.append(user.id)
+    authors[user.id] = user
+  }
+
+  private func storeAvatar(_ id: String, _ data: Data) {
+    if avatars[id] == nil, avatars.count >= Self.avatarCapacity, !avatarOrder.isEmpty {
+      avatars[avatarOrder.removeFirst()] = nil
+    }
+    avatarOrder.removeAll { $0 == id }
+    avatarOrder.append(id)
+    avatars[id] = data
+  }
+
+  /// A profile change evicts that user only; rows reload it when their author disappears.
+  private func invalidateAuthor(_ id: String?) {
+    guard let id, !id.isEmpty else {
+      resetAuthors()
+      return
+    }
+    authors[id] = nil
+    avatars[id] = nil
+    authorOrder.removeAll { $0 == id }
+    avatarOrder.removeAll { $0 == id }
+  }
+
+  private func resetAuthors() {
+    authorGeneration = UUID()
+    authorBatch?.cancel()
+    authorBatch = nil
+    authorQueue = []
+    authorRequests = []
+    authors = [:]
+    avatars = [:]
+    authorOrder = []
+    avatarOrder = []
+  }
+
   public func suspend() {
     sleeping = true
-    restart()
+    restart(reason: "suspend")
   }
 
   public func resume() {
     sleeping = false
-    restart()
+    restart(reason: "resume")
   }
 
   /// Call for both reachability and interface changes; no online polling while offline.
   public func networkChanged(available: Bool) {
-    networkAvailable = available
-    restart()
+    guard available == networkAvailable, available else {
+      networkAvailable = available
+      restart(reason: "network")
+      return
+    }
+    // Wi-Fi rescans and route changes report the same satisfied path repeatedly. A live socket
+    // is probed instead of redialed; a dial in progress already uses the current path.
+    switch state {
+    case .connected, .synchronizing: probeSocket()
+    case .suspended, .reconnecting: restart(reason: "network")
+    default: break
+    }
+  }
+
+  private func probeSocket() {
+    guard probeWorker == nil, let connection = socket else { return }
+    let current = runID
+    probeWorker = Task { [weak self] in
+      do {
+        try await withSocketDeadline(connection, seconds: 5) { try await connection.ping() }
+      } catch {
+        RealtimeDiagnostics.logger.error(
+          "Network probe failed error=\(RealtimeDiagnostics.describe(error), privacy: .public)")
+        // Closing the socket lets the run loop reconnect with its normal backoff.
+        connection.cancel()
+      }
+      guard let self, current == runID else { return }
+      probeWorker = nil
+    }
   }
 
   private func cancelRun() {
@@ -525,13 +680,24 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     historyCursor = nil
     historyPermissionDenied = false
     historyMessage = nil
-    authorRequests = []
+    channelWorker?.cancel()
+    channelWorker = nil
+    channelTaskID = nil
+    isLoadingChannel = false
+    probeWorker?.cancel()
+    probeWorker = nil
+    // Loaded authors survive a run restart; in-flight batches belong to the old run.
     authorGeneration = UUID()
+    authorBatch?.cancel()
+    authorBatch = nil
+    authorQueue = []
+    authorRequests = []
     socket?.cancel()
     socket = nil
   }
 
-  private func restart() {
+  private func restart(reason: String) {
+    RealtimeDiagnostics.logger.info("Realtime restart reason=\(reason, privacy: .public)")
     cancelRun()
     guard let credential else { return }
     guard !sleeping, networkAvailable else {
@@ -584,6 +750,9 @@ private enum MembershipInvalidation: Error { case refreshRequired }
         } catch { return }
       }
       let connectedAt = Date()
+      failurePhase = nil
+      lastEventName = nil
+      var phase = "identity"
       do {
         let server = try MattermostServer(
           credential.serverAddress, allowInsecureLocalhost: allowInsecureLocalhost)
@@ -596,6 +765,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
         }
         try await storage?.cache?.saveIdentity(user, teams: [])
         guard isCurrent(current) else { return }
+        phase = "connect"
         var request = URLRequest(url: try server.webSocketURL(), timeoutInterval: 15)
         request.httpShouldHandleCookies = false
         if authentication == .bearerHeader {
@@ -611,6 +781,9 @@ private enum MembershipInvalidation: Error { case refreshRequired }
         }
       } catch {
         guard isCurrent(current) else { return }
+        RealtimeDiagnostics.runFailed(
+          phase: failurePhase ?? phase, error: error, lastEvent: lastEventName,
+          uptime: Date().timeIntervalSince(connectedAt))
         reactions.cancelPending()
         search.closeContext()
         thread.cancelLoad()
@@ -634,12 +807,8 @@ private enum MembershipInvalidation: Error { case refreshRequired }
           || historyPermissionDenied
         {
           historyPermissionDenied = false
-          authorGeneration = UUID()
+          resetAuthors()
           clearTeamIcons()
-          authors = [:]
-          avatars = [:]
-          authorOrder = []
-          authorRequests = []
           synchronization.setChannels([])
           search.clearSearch()
           thread.close()
@@ -674,6 +843,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     client: MattermostAPIClient, current: UUID
   ) async throws {
     let authentication = authentication
+    failurePhase = "handshake"
     let handshake = try await withSocketDeadline(connection, seconds: 15) {
       if authentication == .challenge {
         let challenge = AuthenticationChallenge(
@@ -702,26 +872,42 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       return AuthenticatedSocket(sequence: sequence, pending: pending)
     }
     guard isCurrent(current) else { throw CancellationError() }
+    failurePhase = "pending-events"
     state = .synchronizing
     synchronization.beginRecovery()
     for event in handshake.pending {
-      try checkPermissions(event)
+      lastEventName = event.event
+      try checkPermissions(event, userID: credential.userID)
       if try await persist(event, current: current) {
         guard isCurrent(current) else { throw CancellationError() }
         try synchronization.apply(event, origin: .recovery, userID: credential.userID)
         try notifications.accept(event, origin: .recovery)
       }
     }
+    failurePhase = nil
     try await withThrowingTaskGroup(of: Void.self) { group in
       group.addTask {
-        try await self.readEvents(
-          connection, sequence: handshake.sequence, userID: credential.userID, current: current)
+        do {
+          try await self.readEvents(
+            connection, sequence: handshake.sequence, userID: credential.userID, current: current)
+        } catch {
+          await self.noteFailure("events")
+          throw error
+        }
       }
       group.addTask {
-        try await self.reconcile(client: client, credential: credential, current: current)
+        do {
+          try await self.reconcile(client: client, credential: credential, current: current)
+        } catch {
+          await self.noteFailure("reconcile")
+          throw error
+        }
       }
       group.addTask {
-        try await self.heartbeat(connection, current: current)
+        do { try await self.heartbeat(connection, current: current) } catch {
+          await self.noteFailure("heartbeat")
+          throw error
+        }
       }
       defer {
         group.cancelAll()
@@ -729,6 +915,11 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       }
       while try await group.next() != nil {}
     }
+  }
+
+  /// The first failing child names the phase; siblings then fail from cancellation.
+  private func noteFailure(_ phase: String) {
+    if failurePhase == nil { failurePhase = phase }
   }
 
   private func readEvents(
@@ -739,6 +930,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     while !Task.isCancelled {
       let event = try WebSocketEvent.decode(await connection.receive())
       guard isCurrent(current) else { return }
+      lastEventName = event.event ?? "reply"
       guard try sequence.accept(event) else { continue }
       if event.event == "hello" { throw WebSocketFailure.sequenceGap }
       if ["preferences_changed", "preference_changed", "channel_member_updated", "user_updated"]
@@ -746,27 +938,24 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       {
         notifications.invalidateSettings()
       }
-      if event.event == "user_updated" {
-        authorGeneration = UUID()
-        authorRequests = []
-        authors = [:]
-        avatars = [:]
-        authorOrder = []
-      }
-      try checkPermissions(event)
+      if event.event == "user_updated" { invalidateAuthor(event.data?.updatedUserID) }
+      try checkPermissions(event, userID: userID)
       guard try await persist(event, current: current) else { continue }
       guard isCurrent(current) else { return }
       let refresh = try synchronization.apply(
         event, origin: state == .connected ? .live : .recovery, userID: userID)
       try notifications.accept(event, origin: state == .connected ? .live : .recovery)
-      if [
-        "posted", "post_deleted", "channel_viewed", "multiple_channels_viewed", "post_unread",
-        "thread_read_changed",
-        "preferences_changed", "preference_changed", "channel_member_updated", "user_updated",
-      ].contains(event.event ?? "") {
+      // Membership and metadata changes refresh navigation over REST. Busy servers broadcast
+      // them constantly for other users, so they must never tear down the socket.
+      if refresh
+        || [
+          "posted", "post_deleted", "channel_viewed", "multiple_channels_viewed", "post_unread",
+          "thread_read_changed",
+          "preferences_changed", "preference_changed", "channel_member_updated", "user_updated",
+        ].contains(event.event ?? "")
+      {
         scheduleNavigationRefresh(current: current)
       }
-      if refresh { throw WebSocketFailure.sequenceGap }
     }
   }
 
@@ -805,33 +994,8 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     guard isCurrent(current) else { throw CancellationError() }
     synchronization.setChannels(Array(channels.values))
     navigation.teams = teams.sorted { ($0.displayName, $0.id) < ($1.displayName, $1.id) }
-    if let ticket = synchronization.beginImport() {
-      try await cache?.selectChannel(ticket.channelID)
-      let priorIDs = Set(synchronization.posts.map(\.id))
-      let cacheTicket = try await cache?.beginImport() ?? .max
-      let page = try await client.channelPosts(
-        channelID: ticket.channelID, page: PostPage(size: 200), token: token)
-      let reactions = try await client.recoverReactions(page, token: token)
-      guard isCurrent(current) else { throw CancellationError() }
-      let checkpoint = UUID()
-      try await cache?.importPosts(
-        Array(page.posts.values), channelID: ticket.channelID,
-        checkpoint: checkpoint, authoritativeWindow: priorIDs, ticket: cacheTicket,
-        reactions: reactions)
-      var visiblePage = page
-      if let cache {
-        let stored = try await cache.recentPosts(channelID: ticket.channelID)
-        visiblePage = ChannelPosts(
-          order: stored.map(\.id),
-          posts: Dictionary(uniqueKeysWithValues: stored.map { ($0.id, $0) }))
-      }
-      guard isCurrent(current),
-        synchronization.commit(
-          visiblePage, reactions: reactions, ticket: ticket, checkpoint: checkpoint)
-      else {
-        throw CancellationError()
-      }
-    }
+    // A selection change during recovery leaves this import stale; the channel loader owns it.
+    _ = try await importLatestPage(client: client, token: token, current: current)
     guard isCurrent(current) else { throw CancellationError() }
     state = .connected
     connectionMessage = nil
@@ -845,6 +1009,94 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     }
     cacheMessage = nil
     scheduleNavigationRefresh(current: current)
+  }
+
+  /// Imports the selected channel's latest page. Returns false when the selection or window
+  /// changed meanwhile, so the page was discarded.
+  private func importLatestPage(
+    client: MattermostAPIClient, token: SessionToken, current: UUID
+  ) async throws -> Bool {
+    guard let ticket = synchronization.beginImport() else { return true }
+    let cache = storage?.cache
+    try await cache?.selectChannel(ticket.channelID)
+    let priorIDs = Set(synchronization.posts.map(\.id))
+    let cacheTicket = try await cache?.beginImport() ?? .max
+    let page = try await client.channelPosts(
+      channelID: ticket.channelID, page: PostPage(size: 200), token: token
+    ).latestWindow(channelID: ticket.channelID, limit: 200)
+    let reactions = try await client.recoverReactions(page, token: token)
+    guard isCurrent(current) else { throw CancellationError() }
+    guard ticket.channelID == synchronization.selectedChannelID else { return false }
+    let checkpoint = UUID()
+    try await cache?.importPosts(
+      Array(page.posts.values), channelID: ticket.channelID,
+      checkpoint: checkpoint, authoritativeWindow: priorIDs, ticket: cacheTicket,
+      reactions: reactions)
+    var visiblePage = page
+    if let cache {
+      let stored = try await cache.recentPosts(channelID: ticket.channelID)
+      visiblePage = ChannelPosts(
+        order: stored.map(\.id),
+        posts: Dictionary(uniqueKeysWithValues: stored.map { ($0.id, $0) }))
+    }
+    guard isCurrent(current) else { throw CancellationError() }
+    return synchronization.commit(
+      visiblePage, reactions: reactions, ticket: ticket, checkpoint: checkpoint)
+  }
+
+  /// Switch channels on the live socket: cancel channel-scoped work, show the cached window,
+  /// then import the latest page. Any failure falls back to full recovery, which also owns
+  /// permission cleanup.
+  private func loadSelectedChannel(_ credential: SessionCredential) {
+    let current = runID
+    let taskID = UUID()
+    acknowledgedRead = nil
+    readStateMessage = nil
+    historyWorker?.cancel()
+    historyWorker = nil
+    historyTaskID = nil
+    isLoadingHistory = false
+    hasOlderMessages = true
+    historyCursor = nil
+    historyMessage = nil
+    channelWorker?.cancel()
+    channelTaskID = taskID
+    isLoadingChannel = true
+    channelWorker = Task { [weak self] in
+      guard let self else { return }
+      defer {
+        if current == runID, channelTaskID == taskID {
+          channelWorker = nil
+          channelTaskID = nil
+          isLoadingChannel = false
+        }
+      }
+      do {
+        if let cache = storage?.cache, let channelID = synchronization.selectedChannelID {
+          try await cache.selectChannel(channelID)
+          let snapshot = try await cache.snapshot()
+          guard isCurrent(current), channelTaskID == taskID else { return }
+          if snapshot.selectedChannelID == synchronization.selectedChannelID {
+            synchronization.restore(snapshot)
+          }
+        }
+        let server = try MattermostServer(
+          credential.serverAddress, allowInsecureLocalhost: allowInsecureLocalhost)
+        let client = try makeClient(server)
+        _ = try await importLatestPage(client: client, token: credential.token, current: current)
+      } catch {
+        guard isCurrent(current), channelTaskID == taskID else { return }
+        RealtimeDiagnostics.runFailed(
+          phase: "channel-switch", error: error, lastEvent: lastEventName, uptime: 0)
+        if error as? APIError == .unauthorized {
+          let callback = unauthorized
+          stop()
+          callback?()
+          return
+        }
+        restart(reason: "channel-switch-failed")
+      }
+    }
   }
 
   /// Coalesce event bursts; an event arriving during a request gets another authoritative pass.
@@ -874,7 +1126,9 @@ private enum MembershipInvalidation: Error { case refreshRequired }
           var snapshot = NavigationSnapshot()
           let notificationUser = try await client.currentUser(token: credential.token)
           var notificationMembers: [String: NavigationMembership] = [:]
-          snapshot.teams = navigation.teams
+          snapshot.teams = try await client.teams(token: credential.token)
+            .sorted { ($0.displayName, $0.id) < ($1.displayName, $1.id) }
+          guard isCurrent(current) else { return }
           let joined = try await client.sidebarChannels(
             userID: credential.userID, token: credential.token)
           let indexed = Dictionary(joined.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -939,7 +1193,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
             navigation: snapshot)
           navigationMessage = nil
           if selected != synchronization.selectedChannelID {
-            restart()
+            restart(reason: "navigation-selection")
             return
           }
         } catch {
@@ -1016,9 +1270,26 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       WebSocketEvent.decode(bytes), origin: .recovery, userID: credential.userID)
   }
 
-  private func checkPermissions(_ event: WebSocketEvent) throws {
-    if ["user_removed", "leave_team", "delete_team", "channel_deleted"].contains(event.event ?? "")
-    {
+  /// Invalidate only when the event revokes this account's access. Missing targeting data is
+  /// treated as affecting this account.
+  private func checkPermissions(_ event: WebSocketEvent, userID: String) throws {
+    let affected: Bool
+    switch event.event {
+    case "user_removed", "leave_team":
+      // Channel/team broadcasts name the removed user in data; the copy sent to the removed
+      // user carries only the broadcast user.
+      let target = event.data?.userID.flatMap { $0.isEmpty ? nil : $0 }
+      let recipient = event.broadcast?.userID.flatMap { $0.isEmpty ? nil : $0 }
+      affected = target == userID || recipient == userID || (target == nil && recipient == nil)
+    case "channel_deleted":
+      let id = event.data?.channelID.flatMap { $0.isEmpty ? nil : $0 }
+      affected = id.map { id in synchronization.channels.contains { $0.id == id } } ?? true
+    case "delete_team":
+      affected = true
+    default:
+      affected = false
+    }
+    if affected {
       synchronization.setChannels([])
       search.clearSearch()
       search.closeContext()

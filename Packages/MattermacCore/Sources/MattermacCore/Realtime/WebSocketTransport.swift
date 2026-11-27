@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 public enum WebSocketFailure: Error, Equatable, Sendable {
   case disconnected, malformedMessage, sequenceGap, timedOut, capacityExceeded
@@ -26,6 +27,7 @@ public struct URLSessionWebSocketTransport: WebSocketTransport {
 private final class NativeWebSocket: WebSocketConnection {
   private let session: URLSession
   private let task: URLSessionWebSocketTask
+  private let cancelled = Mutex(false)
 
   init(request: URLRequest) {
     let configuration = URLSessionConfiguration.ephemeral
@@ -51,7 +53,17 @@ private final class NativeWebSocket: WebSocketConnection {
       @unknown default: throw WebSocketFailure.malformedMessage
       }
     } catch {
-      if (task.response as? HTTPURLResponse)?.statusCode == 401 { throw APIError.unauthorized }
+      let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+      if !cancelled.withLock({ $0 }) {
+        RealtimeDiagnostics.logger.error(
+          """
+          WebSocket receive failed close=\(self.task.closeCode.rawValue, privacy: .public) \
+          status=\(status, privacy: .public) \
+          domain=\((error as NSError).domain, privacy: .public) \
+          code=\((error as NSError).code, privacy: .public)
+          """)
+      }
+      if status == 401 { throw APIError.unauthorized }
       throw WebSocketFailure.disconnected
     }
   }
@@ -77,6 +89,7 @@ private final class NativeWebSocket: WebSocketConnection {
   }
 
   func cancel() {
+    cancelled.withLock { $0 = true }
     task.cancel(with: .goingAway, reason: nil)
     session.invalidateAndCancel()
   }

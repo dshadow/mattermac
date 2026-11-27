@@ -133,7 +133,9 @@ struct ThreadView: View {
           .disabled(thread.composition.isBusy)
       }
     }
-    .task(id: "\(post.userID)-\(realtime.state == .connected)") {
+    .task(
+      id: "\(post.userID)-\(realtime.state == .connected)-\(realtime.authors[post.userID] == nil)"
+    ) {
       await realtime.loadAuthor(post.userID)
     }
   }

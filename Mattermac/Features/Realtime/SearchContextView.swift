@@ -36,7 +36,9 @@ struct SearchContextView: View {
                 in: RoundedRectangle(cornerRadius: 6)
               )
               .id(post.id)
-              .task { await realtime.loadAuthor(post.userID) }
+              .task(id: realtime.authors[post.userID] == nil) {
+                await realtime.loadAuthor(post.userID)
+              }
             }
           }
         }

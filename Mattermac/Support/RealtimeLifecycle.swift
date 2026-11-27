@@ -1,9 +1,12 @@
 import AppKit
 import MattermacCore
 import Network
+import os
 
 /// App-wide hooks, independent of window count and scene activation.
 @MainActor final class RealtimeLifecycle: NSObject, NSApplicationDelegate {
+  nonisolated private static let logger = Logger(
+    subsystem: AppIdentity.bundleIdentifier, category: "Realtime")
   let notifications = NativeNotifications()
   private var realtime: RealtimeSession?
   private var monitor: NWPathMonitor?
@@ -27,6 +30,14 @@ import Network
     let monitor = NWPathMonitor()
     monitor.pathUpdateHandler = { [weak self] path in
       let available = path.status == .satisfied
+      let interfaces = path.availableInterfaces.map { "\($0.type)" }.joined(separator: ",")
+      Self.logger.debug(
+        """
+        Network path update status=\("\(path.status)", privacy: .public) \
+        interfaces=\(interfaces, privacy: .public) \
+        expensive=\(path.isExpensive, privacy: .public) \
+        constrained=\(path.isConstrained, privacy: .public)
+        """)
       Task { @MainActor in
         // Address/route changes can occur without changing the interface type or index.
         self?.realtime?.networkChanged(available: available)

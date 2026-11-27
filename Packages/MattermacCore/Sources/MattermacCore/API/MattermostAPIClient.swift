@@ -295,6 +295,7 @@ public struct MattermostAPIClient: Sendable {
   func decode<Value: Decodable>(_ response: HTTPResponse) throws -> Value {
     try Task.checkCancellation()
     do { return try JSONDecoder().decode(Value.self, from: response.data) } catch {
+      RealtimeDiagnostics.decodingFailed("rest.\(Value.self)", error: error)
       throw APIError.decodingFailed
     }
   }

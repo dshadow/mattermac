@@ -441,7 +441,7 @@ private enum LocalServerTestError: Error {
     guard !realtime.synchronization.channels.isEmpty else {
       throw LocalServerTestError.acceptanceFailed
     }
-    // A channel change restarts the socket and loads the selected channel's REST snapshot.
+    // A channel change keeps the socket and loads the selected channel's REST snapshot.
     if let channel = realtime.synchronization.channels.first {
       realtime.selectChannel(channel.id)
       try await waitForLocalConnection(realtime)
@@ -471,7 +471,7 @@ private enum LocalServerTestError: Error {
 
 @MainActor private func waitForLocalConnection(_ session: RealtimeSession) async throws {
   for _ in 0..<200 {
-    if session.state == .connected { return }
+    if session.state == .connected, !session.isLoadingChannel { return }
     try await Task.sleep(for: .milliseconds(100))
   }
   throw LocalServerTestError.acceptanceFailed

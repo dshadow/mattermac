@@ -8,6 +8,7 @@
 secrets/
 tmp/
 .codex/tmp/
+.claude
 .agents
 
 # Xcode and Swift Package Manager build products and user state.

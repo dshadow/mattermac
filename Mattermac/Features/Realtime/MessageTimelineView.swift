@@ -82,7 +82,10 @@ struct MessageTimelineView: View {
                     .disabled(realtime.composition.isBusy)
                 }
               }
-              .task(id: "\(post.userID)-\(realtime.state == .connected)") {
+              .task(
+                id:
+                  "\(post.userID)-\(realtime.state == .connected)-\(realtime.authors[post.userID] == nil)"
+              ) {
                 await realtime.loadAuthor(post.userID)
               }
             }
@@ -148,7 +151,9 @@ struct MessageTimelineView: View {
         }
         .overlay {
           if posts.isEmpty {
-            if realtime.state == .connecting || realtime.state == .synchronizing {
+            if realtime.state == .connecting || realtime.state == .synchronizing
+              || realtime.isLoadingChannel
+            {
               ProgressView("Loading messages…")
             } else {
               ContentUnavailableView(

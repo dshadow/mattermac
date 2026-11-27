@@ -11,7 +11,21 @@ public struct WebSocketEvent: Decodable, Sendable {
 
   public struct Broadcast: Decodable, Sendable {
     public let channelID: String?
-    enum CodingKeys: String, CodingKey { case channelID = "channel_id" }
+    /// Set when the server addresses the event to one user only.
+    public let userID: String?
+    public let teamID: String?
+    enum CodingKeys: String, CodingKey {
+      case channelID = "channel_id"
+      case userID = "user_id"
+      case teamID = "team_id"
+    }
+
+    public init(from decoder: any Decoder) throws {
+      let container = try decoder.container(keyedBy: CodingKeys.self)
+      channelID = try? container.decodeIfPresent(String.self, forKey: .channelID)
+      userID = try? container.decodeIfPresent(String.self, forKey: .userID)
+      teamID = try? container.decodeIfPresent(String.self, forKey: .teamID)
+    }
   }
 
   public struct Payload: Decodable, Sendable {
@@ -19,15 +33,34 @@ public struct WebSocketEvent: Decodable, Sendable {
     public let reaction: String?
     public let userID: String?
     public let channelID: String?
+    public let teamID: String?
     public let status: String?
     public let mentions: String?
     public let postID: String?
+    /// `user_updated` embeds the user object; only its identifier is retained.
+    public let updatedUserID: String?
+
+    struct UserReference: Decodable { let id: String }
 
     enum CodingKeys: String, CodingKey {
-      case post, reaction, status, mentions
+      case post, reaction, status, mentions, user
       case userID = "user_id"
       case channelID = "channel_id"
+      case teamID = "team_id"
       case postID = "post_id"
+    }
+
+    public init(from decoder: any Decoder) throws {
+      let container = try decoder.container(keyedBy: CodingKeys.self)
+      post = try container.decodeIfPresent(String.self, forKey: .post)
+      reaction = try container.decodeIfPresent(String.self, forKey: .reaction)
+      userID = try container.decodeIfPresent(String.self, forKey: .userID)
+      channelID = try container.decodeIfPresent(String.self, forKey: .channelID)
+      teamID = try? container.decodeIfPresent(String.self, forKey: .teamID)
+      status = try container.decodeIfPresent(String.self, forKey: .status)
+      mentions = try container.decodeIfPresent(String.self, forKey: .mentions)
+      postID = try container.decodeIfPresent(String.self, forKey: .postID)
+      updatedUserID = (try? container.decodeIfPresent(UserReference.self, forKey: .user))?.id
     }
   }
 
@@ -49,14 +82,22 @@ public struct WebSocketEvent: Decodable, Sendable {
       "posted", "post_edited", "post_deleted", "status_change", "typing",
       "reaction_added", "reaction_removed",
     ]
-    data =
-      supported.contains(event ?? "")
-      ? try container.decodeIfPresent(Payload.self, forKey: .data) : nil
+    // Targeting data only narrows invalidation. Unreadable data stays nil, which callers
+    // treat conservatively as affecting the current account.
+    let targeting = ["user_removed", "leave_team", "channel_deleted", "user_updated"]
+    if supported.contains(event ?? "") {
+      data = try container.decodeIfPresent(Payload.self, forKey: .data)
+    } else if targeting.contains(event ?? "") {
+      data = try? container.decodeIfPresent(Payload.self, forKey: .data)
+    } else {
+      data = nil
+    }
   }
 
   public static func decode(_ bytes: Data) throws -> WebSocketEvent {
     guard bytes.count <= 1_048_576 else { throw WebSocketFailure.capacityExceeded }
     do { return try JSONDecoder().decode(Self.self, from: bytes) } catch {
+      RealtimeDiagnostics.decodingFailed("websocket-event", error: error)
       throw WebSocketFailure.malformedMessage
     }
   }
@@ -64,6 +105,7 @@ public struct WebSocketEvent: Decodable, Sendable {
   func embedded<Value: Decodable>(_ value: String?, as: Value.Type) throws -> Value {
     guard let value else { throw WebSocketFailure.malformedMessage }
     do { return try JSONDecoder().decode(Value.self, from: Data(value.utf8)) } catch {
+      RealtimeDiagnostics.decodingFailed("\(event ?? "none").\(Value.self)", error: error)
       throw WebSocketFailure.malformedMessage
     }
   }

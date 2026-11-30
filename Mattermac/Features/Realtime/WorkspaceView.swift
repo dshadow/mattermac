@@ -492,7 +492,7 @@ private struct ChannelSidebarRow: View, Equatable {
         HStack(spacing: 4) {
           Text(title).lineLimit(1)
           if let customStatus, !customStatus.emoji.isEmpty {
-            let label = customStatus.text.isEmpty ? customStatus.emoji : customStatus.text
+            let label = customStatus.summary()
             ReactionEmojiView(name: customStatus.emoji, store: realtime.messageEmoji, size: 13)
               .help(label)
               .accessibilityLabel("Custom status: \(label)")

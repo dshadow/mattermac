@@ -89,6 +89,19 @@ public struct CustomStatus: Codable, Sendable, Equatable {
     return expiresAt <= now
   }
 
+  /// Tooltip text: "On vacation · Until tomorrow 9:00 AM". Falls back to the emoji name when
+  /// there is no text; statuses that never clear have no expiry part.
+  public func summary(
+    now: Date = Date(), calendar: Calendar = .current, locale: Locale = .current
+  ) -> String {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    var parts = [trimmed.isEmpty ? (emoji.isEmpty ? "Custom status" : ":\(emoji):") : trimmed]
+    if let expiresAt {
+      parts.append(StatusExpiryText.until(expiresAt, now: now, calendar: calendar, locale: locale))
+    }
+    return parts.joined(separator: " · ")
+  }
+
   /// Decodes the JSON string the server keeps in `props.customStatus`.
   public static func fromProp(_ value: String?) -> CustomStatus? {
     guard let value, !value.isEmpty, value.utf8.count <= 4_096,

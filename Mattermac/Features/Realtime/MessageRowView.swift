@@ -80,7 +80,7 @@ struct MessageRowView: View {
             if !grouped { Text(post.isSystem ? "System" : name).fontWeight(.semibold) }
             if !grouped, let customStatus {
               ReactionEmojiView(name: customStatus.emoji, store: emoji, size: 14)
-                .help(customStatus.text.isEmpty ? customStatus.emoji : customStatus.text)
+                .help(customStatus.summary())
             }
             if !grouped, post.overrideUsername != nil || post.overrideIconURL != nil {
               // Mark integration-supplied identities so they cannot pass as real users.

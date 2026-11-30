@@ -181,7 +181,7 @@ struct AccountStatusView: View {
 
   private var helpText: String {
     var parts = [status.availability?.title ?? "Unknown"]
-    if let custom = status.visibleCustomStatus, !custom.text.isEmpty { parts.append(custom.text) }
+    if let custom = status.visibleCustomStatus { parts.append(custom.summary()) }
     return parts.joined(separator: " · ")
   }
 }

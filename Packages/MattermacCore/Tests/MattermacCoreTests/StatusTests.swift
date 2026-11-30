@@ -204,3 +204,25 @@ private actor StatusHTTP: HTTPTransport {
       emoji: "a", text: "b", duration: .oneHour, expiresAt: now.addingTimeInterval(-1)))
   #expect(await http.requests.count == before)
 }
+
+@Test func customStatusSummaryIncludesExpiry() throws {
+  var calendar = Calendar(identifier: .gregorian)
+  calendar.timeZone = try #require(TimeZone(identifier: "UTC"))
+  let locale = Locale(identifier: "en_US")
+  let now = try #require(
+    calendar.date(from: DateComponents(year: 2025, month: 10, day: 29, hour: 14)))
+  let meeting = CustomStatus(
+    emoji: "calendar", text: "In a meeting", duration: .oneHour,
+    expiresAt: now.addingTimeInterval(3_600))
+  #expect(
+    meeting.summary(now: now, calendar: calendar, locale: locale)
+      .hasPrefix("In a meeting · Until 3:00"))
+  let vacation = CustomStatus(
+    emoji: "palm_tree", text: "", duration: .dateAndTime,
+    expiresAt: now.addingTimeInterval(86_400))
+  #expect(
+    vacation.summary(now: now, calendar: calendar, locale: locale)
+      .hasPrefix(":palm_tree: · Until tomorrow 2:00"))
+  let forever = CustomStatus(emoji: "coffee", text: "Break")
+  #expect(forever.summary(now: now, calendar: calendar, locale: locale) == "Break")
+}

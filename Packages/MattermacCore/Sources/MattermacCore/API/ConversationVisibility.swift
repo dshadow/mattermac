@@ -31,6 +31,17 @@ extension MattermostAPIClient {
       .leaveChannel, path: ["channels", channelID, "members", userID], token: token)
   }
 
+  /// Muted channels count only mentions as unread, matching the official clients.
+  /// The server merges these props into the member's existing notify_props.
+  public func setChannelMuted(
+    _ muted: Bool, channelID: String, userID: String, token: SessionToken
+  ) async throws {
+    guard !channelID.isEmpty, !userID.isEmpty else { throw APIError.invalidConfiguration }
+    _ = try await send(
+      .updateChannelNotifyProps, path: ["channels", channelID, "members", userID, "notify_props"],
+      token: token, body: encode(["mark_unread": muted ? "mention" : "all"]))
+  }
+
   public func setConversationVisible(
     _ visible: Bool, channel: MattermostChannel, userID: String, token: SessionToken
   ) async throws {

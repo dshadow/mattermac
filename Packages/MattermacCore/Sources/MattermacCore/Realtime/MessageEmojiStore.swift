@@ -6,7 +6,8 @@ public struct MattermostEmoji: Decodable, Equatable, Sendable {
   public let name: String
 }
 
-/// Only visible-message emoji are requested. Account-scoped, memory-only, bounded to 4 MiB.
+/// Only displayed emoji are requested. Account-scoped, memory-only, bounded to 256 images
+/// and 4 MiB.
 @MainActor @Observable public final class MessageEmojiStore {
   public private(set) var images: [String: Data] = [:]
   private var client: MattermostAPIClient?
@@ -72,7 +73,7 @@ public struct MattermostEmoji: Decodable, Equatable, Sendable {
         }
         let data = try await client.emojiImage(id: value.id, token: token)
         guard generation == run, !Task.isCancelled else { return }
-        while images.count >= 64
+        while images.count >= 256
           || images.values.reduce(0, { $0 + $1.count }) + data.count > 4_194_304
         {
           guard !order.isEmpty else { break }

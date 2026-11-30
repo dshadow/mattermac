@@ -142,6 +142,12 @@ import Testing
     let f = NotificationFixture()
     f.configure(messages: 10, mentions: 2)
     #expect(f.session.badgeCount == 2)
+    // Channel activity without mentions is not counted but still marks the dock unread.
+    f.configure(messages: 3)
+    #expect(f.session.badgeCount == 0)
+    #expect(f.session.hasUnread)
+    f.configure()
+    #expect(!f.session.hasUnread)
     f.channel = MattermostChannel(
       id: "channel", teamID: "", name: "dm", displayName: "", type: "D")
     f.configure(messages: 10, mentions: 2)
@@ -149,6 +155,10 @@ import Testing
     f.member.notifyProps = ["mark_unread": "mention"]
     f.configure(messages: 10, mentions: 2)
     #expect(f.session.badgeCount == 0)
+    #expect(!f.session.hasUnread)
+    f.configure(messages: 3)
+    f.session.stop()
+    #expect(!f.session.hasUnread)
   }
 
   @Test func visibleReadersIndependentAndRemovable() {

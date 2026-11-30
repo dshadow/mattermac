@@ -165,7 +165,12 @@ public struct CacheRepository: Sendable {
           if previous?.value(forKey: "isTombstone") as? Bool == true { continue }
           if let revision = previous?.value(forKey: "revision") as? Int64, revision >= post.updateAt
           {
-            continue
+            // Same server revision: refresh only when the stored copy lacks newly decoded
+            // fields (for example props added in a newer app version). Never go backwards.
+            guard revision == post.updateAt,
+              let stored = previous?.value(forKey: "payload") as? Data,
+              try stored != JSONEncoder().encode(post)
+            else { continue }
           }
         }
         try Records.put(

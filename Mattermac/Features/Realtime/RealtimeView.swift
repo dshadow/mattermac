@@ -8,13 +8,25 @@ struct RealtimeView: View {
     HSplitView {
       conversation
         .frame(minWidth: 280)
-      if realtime.thread.channelID == realtime.synchronization.selectedChannelID,
+      if showsPinned {
+        PinnedMessagesView(realtime: realtime)
+          .frame(minWidth: 300, idealWidth: 380, maxWidth: 600)
+      } else if realtime.thread.channelID == realtime.synchronization.selectedChannelID,
         realtime.thread.rootID != nil
       {
-        ThreadView(realtime: realtime)
+        ThreadView(realtime: realtime, thread: realtime.thread)
           .frame(minWidth: 300, idealWidth: 380, maxWidth: 600)
       }
     }
+    // The side panel holds one view: a newly opened thread replaces the pinned list.
+    .onChange(of: realtime.thread.rootID) { _, rootID in
+      if rootID != nil { realtime.pinned.hide() }
+    }
+  }
+
+  private var showsPinned: Bool {
+    realtime.pinned.isPresented
+      && realtime.pinned.channelID == realtime.synchronization.selectedChannelID
   }
 
   private var conversation: some View {

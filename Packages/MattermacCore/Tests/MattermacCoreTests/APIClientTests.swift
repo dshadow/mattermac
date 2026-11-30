@@ -42,6 +42,163 @@ private actor Delays {
   func append(_ value: TimeInterval) { values.append(value) }
 }
 
+@Test func channelMemberManagementUsesDistinctAuthenticatedRequests() async throws {
+  let roster =
+    #"[{"channel_id":"channel1","user_id":"a","roles":"channel_user channel_admin"},"#
+    + #"{"channel_id":"channel1","user_id":"b","roles":"channel_user channel_admin","scheme_admin":false},"#
+    + #"{"channel_id":"channel1","user_id":"c","roles":"channel_user","scheme_admin":true},"#
+    + #"{"channel_id":"channel1","user_id":"d","roles":"channel_user","scheme_admin":false}]"#
+  let transport = ScriptedTransport([
+    .response(200, roster), .response(201, "{}"), .response(200, "{}"), .response(200, "{}"),
+    .failure(.timedOut),
+  ])
+  let api = try client(transport)
+  let token = try SessionToken("syntheticToken")
+  let members = try await api.channelMembers(channelID: "channel1", page: 1, token: token)
+  #expect(members.map(\.userID) == ["a", "b", "c", "d"])
+  #expect(members.map(\.isAdmin) == [true, true, true, false])
+  try await api.addChannelMember(channelID: "channel1", userID: "user2", token: token)
+  try await api.setChannelAdmin(true, channelID: "channel1", userID: "user2", token: token)
+  try await api.removeChannelMember(channelID: "channel1", userID: "user2", token: token)
+  await #expect(throws: APIError.timedOut) {
+    try await api.addChannelMember(channelID: "channel1", userID: "user3", token: token)
+  }
+  await #expect(throws: APIError.invalidConfiguration) {
+    try await api.removeChannelMember(channelID: "channel1", userID: "", token: token)
+  }
+  let requests = await transport.requests
+  #expect(requests.count == 5)
+  #expect(requests.map(\.httpMethod) == ["GET", "POST", "PUT", "DELETE", "POST"])
+  #expect(requests[0].url?.path == "/mattermost/api/v4/channels/channel1/members")
+  #expect(requests[0].url?.query == "page=1&per_page=200")
+  #expect(requests[1].url?.path == "/mattermost/api/v4/channels/channel1/members")
+  #expect(
+    try JSONDecoder().decode([String: String].self, from: #require(requests[1].httpBody))
+      == ["user_id": "user2"])
+  #expect(
+    requests[2].url?.path == "/mattermost/api/v4/channels/channel1/members/user2/schemeRoles")
+  #expect(
+    try JSONDecoder().decode([String: Bool].self, from: #require(requests[2].httpBody))
+      == ["scheme_admin": true, "scheme_user": true])
+  #expect(requests[3].url?.path == "/mattermost/api/v4/channels/channel1/members/user2")
+  for request in requests {
+    #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer syntheticToken")
+  }
+}
+
+@Test func channelMemberEntriesSortAndLabelStably() {
+  let named = MattermostUser(
+    id: "2", username: "Bob", firstName: "Bob", lastName: "Stone", mfaActive: nil)
+  let bare = MattermostUser(
+    id: "1", username: "alice", firstName: "", lastName: nil, mfaActive: nil)
+  let entries = ChannelMemberEntry.sorted([
+    ChannelMemberEntry(user: named, isAdmin: true), ChannelMemberEntry(user: bare, isAdmin: false),
+  ])
+  #expect(entries.map(\.id) == ["1", "2"])
+  #expect(entries.map(\.displayName) == ["@alice", "Bob Stone (@Bob)"])
+}
+
+@Test func channelSettingsUsePatchPrivacyAndOwnMembership() async throws {
+  let updated =
+    #"{"id":"c1","team_id":"t","name":"n","display_name":"Renamed","type":"O","header":"New"}"#
+  let converted = #"{"id":"c1","team_id":"t","name":"n","display_name":"Renamed","type":"P"}"#
+  let member = #"{"channel_id":"c1","user_id":"me","roles":"channel_user","scheme_admin":true}"#
+  let transport = ScriptedTransport([
+    .response(200, member), .response(200, updated), .response(200, converted),
+    .response(200, #"{"id":"other","team_id":"t","name":"n","display_name":"X","type":"O"}"#),
+  ])
+  let api = try client(transport)
+  let token = try SessionToken("syntheticToken")
+  #expect(try await api.ownChannelMember(channelID: "c1", token: token).isAdmin)
+  let patched = try await api.patchChannel(
+    channelID: "c1", displayName: "  Renamed ", header: "New", token: token)
+  #expect(patched.displayName == "Renamed" && patched.header == "New")
+  #expect(try await api.setChannelPrivate(true, channelID: "c1", token: token).type == "P")
+  await #expect(throws: APIError.decodingFailed) {
+    try await api.setChannelPrivate(false, channelID: "c1", token: token)
+  }
+  await #expect(throws: APIError.invalidConfiguration) {
+    try await api.patchChannel(channelID: "c1", displayName: "  ", header: "", token: token)
+  }
+  await #expect(throws: APIError.invalidConfiguration) {
+    try await api.patchChannel(
+      channelID: "c1", displayName: "ok", header: String(repeating: "h", count: 1025),
+      token: token)
+  }
+  let requests = await transport.requests
+  #expect(requests.count == 4)
+  #expect(requests.map(\.httpMethod) == ["GET", "PUT", "PUT", "PUT"])
+  #expect(requests[0].url?.path == "/mattermost/api/v4/channels/c1/members/me")
+  #expect(requests[1].url?.path == "/mattermost/api/v4/channels/c1/patch")
+  #expect(
+    try JSONDecoder().decode([String: String].self, from: #require(requests[1].httpBody))
+      == ["display_name": "Renamed", "header": "New"])
+  #expect(requests[2].url?.path == "/mattermost/api/v4/channels/c1/privacy")
+  #expect(
+    try JSONDecoder().decode([String: String].self, from: #require(requests[2].httpBody))
+      == ["privacy": "P"])
+  #expect(
+    try JSONDecoder().decode([String: String].self, from: #require(requests[3].httpBody))
+      == ["privacy": "O"])
+}
+
+@Test func channelHeaderDecodesAndSurvivesEncoding() throws {
+  let decoder = JSONDecoder()
+  let channel = try decoder.decode(
+    MattermostChannel.self,
+    from: Data(
+      #"{"id":"c","team_id":"t","name":"n","display_name":"N","type":"O","header":"**Hi** there"}"#
+        .utf8))
+  #expect(channel.header == "**Hi** there")
+  #expect(
+    try decoder.decode(MattermostChannel.self, from: JSONEncoder().encode(channel)) == channel)
+  let bare = try decoder.decode(
+    MattermostChannel.self,
+    from: Data(#"{"id":"c","team_id":"t","name":"n","display_name":"N","type":"O"}"#.utf8))
+  #expect(bare.header == nil)
+}
+
+@Test func systemAdminsAreListedAsChannelAdmins() throws {
+  let decode = { (json: String) in
+    try JSONDecoder().decode(MattermostUser.self, from: Data(json.utf8))
+  }
+  let system = try decode(#"{"id":"s","username":"root","roles":"system_user system_admin"}"#)
+  let plain = try decode(#"{"id":"p","username":"pat","roles":"system_user"}"#)
+  let legacy = try decode(#"{"id":"l","username":"lee"}"#)
+  let entries = [system, plain, legacy].map { ChannelMemberEntry(user: $0, isAdmin: false) }
+  #expect(entries.map(\.isSystemAdmin) == [true, false, false])
+  #expect(entries.map(\.isListedAsAdmin) == [true, false, false])
+  #expect(ChannelMemberEntry(user: plain, isAdmin: true).isListedAsAdmin)
+}
+
+@Test func muteAndUnmutePatchMarkUnreadWithoutRetry() async throws {
+  let transport = ScriptedTransport([
+    .response(200, "{}"), .response(200, "{}"), .failure(.timedOut),
+  ])
+  let api = try client(transport)
+  let token = try SessionToken("syntheticToken")
+  try await api.setChannelMuted(true, channelID: "channel1", userID: "user1", token: token)
+  try await api.setChannelMuted(false, channelID: "channel1", userID: "user1", token: token)
+  await #expect(throws: APIError.timedOut) {
+    try await api.setChannelMuted(true, channelID: "channel1", userID: "user1", token: token)
+  }
+  await #expect(throws: APIError.invalidConfiguration) {
+    try await api.setChannelMuted(true, channelID: "", userID: "user1", token: token)
+  }
+  let requests = await transport.requests
+  #expect(requests.count == 3)
+  for (index, value) in [(0, "mention"), (1, "all")] {
+    #expect(requests[index].httpMethod == "PUT")
+    #expect(
+      requests[index].url?.path == "/mattermost/api/v4/channels/channel1/members/user1/notify_props"
+    )
+    #expect(requests[index].value(forHTTPHeaderField: "Authorization") == "Bearer syntheticToken")
+    let body = try JSONDecoder().decode(
+      [String: String].self, from: #require(requests[index].httpBody))
+    #expect(body == ["mark_unread": value])
+  }
+}
+
 @Test func leaveAndCloseUseDistinctAuthenticatedMutationsWithoutRetry() async throws {
   let transport = ScriptedTransport([
     .response(200, "{}"), .response(200, "{}"), .response(200, "{}"), .failure(.timedOut),

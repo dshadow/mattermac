@@ -217,7 +217,11 @@ private actor RealtimeHTTP: HTTPTransport {
       json = #"{"channel_id":"channel1","msg_count":8,"mention_count":1}"#
     } else if path.hasSuffix("/status/ids") {
       if presenceDenied { throw APIError.forbidden }
-      json = #"[{"user_id":"other","status":"away"}]"#
+      let ids = try JSONDecoder().decode([String].self, from: request.httpBody ?? Data("[]".utf8))
+      json =
+        ids.contains("third")
+        ? #"[{"user_id":"third","status":"dnd"}]"#
+        : #"[{"user_id":"other","status":"away"}]"#
     } else if path.hasSuffix("/channels/members") {
       membershipRequests += 1
       json = "[{\"channel_id\":\"channel1\",\"msg_count\":0,\"mention_count\":\(mentions)}]"
@@ -404,13 +408,15 @@ private func realtimeCredential() throws -> SessionCredential {
 @MainActor private func realtime(
   sockets: TestSocketTransport, http: RealtimeHTTP,
   authentication: WebSocketAuthentication = .bearerHeader,
-  storage: AccountPersistence? = nil
+  storage: AccountPersistence? = nil,
+  iconTransport: any HTTPTransport = RejectingIconTransport()
 ) -> RealtimeSession {
   RealtimeSession(
     storage: storage,
     transport: sockets, authentication: authentication,
     makeClient: { try MattermostAPIClient(server: $0, transport: http, log: { _ in }) },
-    sleep: { _ in try await Task.sleep(for: .milliseconds(10)) }, random: { 0.5 })
+    sleep: { _ in try await Task.sleep(for: .milliseconds(10)) }, random: { 0.5 },
+    iconTransport: iconTransport)
 }
 
 @Test @MainActor func teamIconsLoadOnceAndClearWhenAccountStops() async throws {
@@ -532,6 +538,31 @@ private func realtimeCredential() throws -> SessionCredential {
   try await eventually { !session.isLoadingHistory }
   #expect(session.synchronization.posts.first { $0.id == "older" }?.updateAt == 50)
   #expect(!session.synchronization.posts.contains { $0.id == "deleted" })
+  session.stop()
+  try await storage.clear(for: account)
+}
+
+@Test @MainActor func clearCacheReplacesEqualRevisionPostsInTheVisibleWindow() async throws {
+  var root = URL(fileURLWithPath: #filePath)
+  for _ in 0..<5 { root.deleteLastPathComponent() }
+  root.appendPathComponent("tmp/realtime-clear-cache/\(UUID().uuidString)")
+  let storage = AccountPersistence(root: root)
+  let credential = try realtimeCredential()
+  let account = SessionAccount(serverAddress: credential.serverAddress, userID: credential.userID)
+  try await storage.reconcile(for: account)
+  let http = RealtimeHTTP()
+  let first = TestSocket()
+  first.push(try eventBytes("hello"))
+  let second = TestSocket()
+  second.push(try eventBytes("hello"))
+  let session = realtime(
+    sockets: TestSocketTransport([first, second]), http: http, storage: storage)
+  session.start(credential: credential, unauthorized: {})
+  try await eventually { session.state == .connected }
+  #expect(session.synchronization.posts.first?.message == "revision 10")
+  await http.setPosts([postJSON().replacingOccurrences(of: "revision 10", with: "refreshed")])
+  try await session.clearCache()
+  try await eventually { session.synchronization.posts.first?.message == "refreshed" }
   session.stop()
   try await storage.clear(for: account)
 }
@@ -1453,4 +1484,102 @@ private actor DelayedIdentityHTTP: HTTPTransport {
     userID: "user1")
   #expect(sync.posts.isEmpty)
   #expect(sync.mentionPostIDs.isEmpty)
+}
+
+@Test @MainActor func detachingThreadMovesItToOwnSessionUntilClosedOrStopped() async throws {
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let session = realtime(sockets: TestSocketTransport([socket]), http: RealtimeHTTP())
+  defer { session.stop() }
+  #expect(await session.detachThread() == nil)
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.state == .connected }
+  let root = MattermostPost(
+    id: "root", userID: "user1", channelID: "channel1", rootID: "", message: "Synthetic root",
+    createAt: 1, updateAt: 1, deleteAt: 0, hasReactions: nil)
+  session.thread.open(root)
+  #expect(await session.detachThread() == "root")
+  #expect(session.thread.rootID == nil)
+  let detached = try #require(session.detachedThreads["root"])
+  #expect(detached.rootID == "root" && detached.channelID == "channel1")
+  #expect(detached !== session.thread)
+  // Reopening the same thread reuses the existing window session.
+  session.thread.open(root)
+  #expect(await session.detachThread() == "root")
+  #expect(session.detachedThreads["root"] === detached)
+  await session.closeDetachedThread("root")
+  #expect(session.detachedThreads.isEmpty)
+  #expect(detached.rootID == nil)
+  session.thread.open(root)
+  _ = await session.detachThread()
+  #expect(session.detachedThreads.count == 1)
+  session.stop()
+  #expect(session.detachedThreads.isEmpty)
+}
+
+/// Default for tests: any external icon request is a failure the test did not expect.
+private struct RejectingIconTransport: HTTPTransport {
+  func send(_ request: URLRequest) async throws -> HTTPResponse {
+    Issue.record("Unexpected external icon request to \(request.url?.host ?? "")")
+    throw APIError.invalidResponse
+  }
+}
+
+private actor RecordingIconTransport: HTTPTransport {
+  private(set) var requests: [URLRequest] = []
+
+  func send(_ request: URLRequest) async throws -> HTTPResponse {
+    requests.append(request)
+    return HTTPResponse(
+      data: Data(repeating: 1, count: 8),
+      response: HTTPURLResponse(
+        url: request.url!, statusCode: 200, httpVersion: nil,
+        headerFields: ["Content-Type": "image/png"])!)
+  }
+}
+
+@Test @MainActor func trustedIconDomainsLoadExternalIconsWithoutCredentials() async throws {
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let icons = RecordingIconTransport()
+  let session = realtime(
+    sockets: TestSocketTransport([socket]), http: RealtimeHTTP(), iconTransport: icons)
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.state == .connected }
+  let icon = "https://images.example.org/hook.png"
+  // Not trusted yet: nothing is requested.
+  #expect(!session.canLoadPostIcon(icon))
+  await session.loadPostIcon(icon)
+  #expect(await icons.requests.isEmpty)
+  session.trustedIconDomains = TrustedIconDomains.parse("example.org")
+  #expect(session.canLoadPostIcon(icon))
+  #expect(!session.canLoadPostIcon("https://images.example.org.evil.test/hook.png"))
+  #expect(!session.canLoadPostIcon("http://images.example.org/hook.png"))
+  await session.loadPostIcon(icon)
+  #expect(session.postIcons[icon]?.count == 8)
+  let request = try #require(await icons.requests.first)
+  #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+  #expect(request.value(forHTTPHeaderField: "Cookie") == nil)
+  #expect(request.httpShouldHandleCookies == false)
+}
+
+@Test @MainActor func authorLoadsFetchPresenceForMessageAvatars() async throws {
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let http = RealtimeHTTP()
+  let session = realtime(sockets: TestSocketTransport([socket]), http: http)
+  defer { session.stop() }
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.state == .connected }
+  #expect(session.presence(for: "third") == nil)
+  await session.loadAuthor("third")
+  #expect(session.presence(for: "third") == "dnd")
+  // Live socket changes win over the fetched snapshot.
+  socket.push(
+    try eventBytes(
+      "status_change", seq: 1, data: ["user_id": "third", "status": "online"], channel: ""))
+  try await eventually { session.presence(for: "third") == "online" }
+  session.stop()
+  #expect(session.presence(for: "third") == nil)
 }

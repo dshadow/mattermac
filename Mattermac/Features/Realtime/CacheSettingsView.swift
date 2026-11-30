@@ -4,12 +4,25 @@ import SwiftUI
 struct CacheSettingsView: View {
   @AppStorage("sendWithEnter") private var sendWithEnter = false
   @AppStorage("showTeamLabels") private var showTeamLabels = false
+  @AppStorage("trustedIconDomains") private var trustedIconDomainsText = ""
   let persistence: AccountPersistence
   let activeChannelID: String?
   let notifications: NativeNotifications
+  let realtime: RealtimeSession?
+  let session: AuthenticationSession
+  @State private var confirmingClear = false
+  @State private var clearing = false
+  @State private var clearError: String?
 
   var body: some View {
     Form {
+      if session.phase == .authenticated {
+        Section("Account") {
+          LabeledContent("Signed in as", value: session.user.map { "@\($0.username)" } ?? "—")
+          LabeledContent("Server", value: session.serverAddress)
+          SignOutButton(session: session)
+        }
+      }
       Toggle("Show team labels", isOn: $showTeamLabels)
       Button("Enable Notifications…") { Task { await notifications.requestPermission() } }
       Text(notifications.permissionMessage).font(.caption).foregroundStyle(.secondary)
@@ -43,6 +56,29 @@ struct CacheSettingsView: View {
           "\(usage.records) cached records · \(ByteCountFormatter.string(fromByteCount: usage.physicalBytes, countStyle: .file)) on disk"
         )
       }
+      TextField(
+        "Also load integration icons from", text: $trustedIconDomainsText,
+        prompt: Text("example.com"))
+      if let suggestion, !TrustedIconDomains.parse(trustedIconDomainsText).contains(suggestion) {
+        Button("Add \(suggestion)") {
+          trustedIconDomainsText = (TrustedIconDomains.parse(trustedIconDomainsText) + [suggestion])
+            .joined(separator: ", ")
+        }
+      }
+      Text(
+        "Icons from your Mattermost server always load. Listed domains and their subdomains also load over HTTPS without your sign-in, so those hosts can see your IP address. Separate domains with commas."
+      )
+      .font(.caption).foregroundStyle(.secondary)
+      HStack {
+        Button("Clear Cache…", role: .destructive) { confirmingClear = true }
+          .disabled(realtime == nil || clearing)
+        if clearing { ProgressView().controlSize(.small) }
+      }
+      Text(
+        "Removes cached messages and attachments, then reloads them from the server. Drafts and pending messages are kept."
+      )
+      .font(.caption).foregroundStyle(.secondary)
+      if let clearError { Text(clearError).foregroundStyle(.red) }
       if let notice = persistence.notice { Text(notice).foregroundStyle(.secondary) }
       Text(
         "Local databases rely on macOS permissions and your FileVault settings. They are not independently encrypted."
@@ -52,5 +88,32 @@ struct CacheSettingsView: View {
     .formStyle(.grouped)
     .frame(width: 480)
     .task { await persistence.maintain(activeChannelID: activeChannelID) }
+    .confirmationDialog(
+      "Clear the local cache?", isPresented: $confirmingClear, titleVisibility: .visible
+    ) {
+      Button("Clear Cache", role: .destructive) { clearCache() }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text("Cached messages and attachments are deleted and downloaded again as needed.")
+    }
+  }
+
+  /// The signed-in server's parent domain, offered but never added automatically.
+  private var suggestion: String? {
+    realtime?.serverAddress.flatMap(TrustedIconDomains.suggestion(forServer:))
+  }
+
+  private func clearCache() {
+    guard let realtime, !clearing else { return }
+    clearing = true
+    clearError = nil
+    Task {
+      defer { clearing = false }
+      do {
+        try await realtime.clearCache()
+      } catch {
+        clearError = "The cache could not be cleared. Try again after the connection settles."
+      }
+    }
   }
 }

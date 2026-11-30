@@ -29,8 +29,8 @@ private func navigationChannel(type: String = "O", count: Int? = nil) -> Matterm
   for type in ["O", "P", "D", "G", "future"] {
     let channel = navigationChannel(type: type)
     #expect(ChannelGroup.allCases.filter { $0.contains(channel) }.count == 1)
-    #expect(ChannelGroup.channels.contains(channel) == (type != "D"))
-    #expect(ChannelGroup.directMessages.contains(channel) == (type == "D"))
+    #expect(ChannelGroup.channels.contains(channel) == !["D", "G"].contains(type))
+    #expect(ChannelGroup.directMessages.contains(channel) == ["D", "G"].contains(type))
     #expect(
       ChannelGroup.allCases.filter { $0.contains(channel, favoriteIDs: [channel.id]) }
         == [.favorites])
@@ -81,6 +81,18 @@ private func navigationChannel(type: String = "O", count: Int? = nil) -> Matterm
   #expect(snapshot.title(for: navigationChannel(), currentUserID: "me") == "me__peer")
 }
 
+@Test func groupTitlesOmitCurrentUser() {
+  let snapshot = NavigationSnapshot()
+  let group = MattermostChannel(
+    id: "group", teamID: "", name: "hash", displayName: "alice, Me, bob", type: "G")
+  #expect(
+    snapshot.title(for: group, currentUserID: "id", currentUsername: "me") == "alice, bob")
+  #expect(snapshot.title(for: group, currentUserID: "id") == "alice, Me, bob")
+  let onlyMe = MattermostChannel(
+    id: "solo", teamID: "", name: "hash", displayName: "me", type: "G")
+  #expect(snapshot.title(for: onlyMe, currentUserID: "id", currentUsername: "me") == "me")
+}
+
 @Test @MainActor func restartRestoresExplicitSelectionAcrossTeams() async throws {
   var directory = URL(fileURLWithPath: #filePath)
   for _ in 0..<5 { directory.deleteLastPathComponent() }
@@ -111,4 +123,26 @@ private func navigationChannel(type: String = "O", count: Int? = nil) -> Matterm
   #expect(coordinator.channels.first { $0.id == coordinator.selectedChannelID }?.teamID == "two")
   #expect(try await restored.teams().count == 2)
   try await reopened.close(removeFiles: true)
+}
+
+@Test func conversationTitlesPreferFullNames() throws {
+  var snapshot = NavigationSnapshot()
+  snapshot.users["peer"] = try JSONDecoder().decode(
+    MattermostUser.self,
+    from: Data(#"{"id":"peer","username":"alice","first_name":"Alice","last_name":"Doe"}"#.utf8))
+  snapshot.users["gone"] = try JSONDecoder().decode(
+    MattermostUser.self, from: Data(#"{"id":"gone","username":"bob","delete_at":5}"#.utf8))
+  #expect(snapshot.title(for: navigationChannel(type: "D"), currentUserID: "me") == "Alice Doe")
+  let group = MattermostChannel(
+    id: "group", teamID: "", name: "hash", displayName: "ALICE, me, bob, carol", type: "G")
+  #expect(
+    snapshot.title(for: group, currentUserID: "me", currentUsername: "me")
+      == "Alice Doe, Deactivated user, carol")
+}
+
+@Test func displayNameFallsBackToUsername() throws {
+  let user = try JSONDecoder().decode(
+    MattermostUser.self,
+    from: Data(#"{"id":"u","username":"carol","first_name":" ","last_name":""}"#.utf8))
+  #expect(user.displayName == "@carol")
 }

@@ -117,6 +117,17 @@ public struct MattermostAPIClient: Sendable {
     return values ?? []
   }
 
+  /// An integration post icon hosted on this server. Other origins are rejected before sending.
+  public func postIcon(reference: String, token: SessionToken) async throws -> Data {
+    guard let path = server.apiPath(for: reference) else { throw APIError.invalidConfiguration }
+    let response = try await send(.postIcon, path: path, token: token)
+    guard response.data.count <= 262_144,
+      ["image/png", "image/gif", "image/jpeg", "image/webp"].contains(
+        response.response.mimeType?.lowercased() ?? "")
+    else { throw APIError.decodingFailed }
+    return response.data
+  }
+
   public func emojiImage(id: String, token: SessionToken) async throws -> Data {
     guard id.range(of: #"^[a-z0-9]{26}$"#, options: .regularExpression) != nil else {
       throw APIError.invalidConfiguration
@@ -162,6 +173,17 @@ public struct MattermostAPIClient: Sendable {
       await send(
         .editPost, path: ["posts", id, "patch"], token: token,
         body: encode(EditPost(message: message))))
+  }
+
+  /// The server returns every pinned post of the channel in one unpaged list.
+  public func pinnedPosts(channelID: String, token: SessionToken) async throws -> ChannelPosts {
+    guard !channelID.isEmpty else { throw APIError.invalidConfiguration }
+    let page: ChannelPosts = try decode(
+      await send(.pinnedPosts, path: ["channels", channelID, "pinned"], token: token))
+    guard page.posts.count <= PinnedMessagesSession.maximumCount else {
+      throw APIError.decodingFailed
+    }
+    return page
   }
 
   public func deletePost(id: String, token: SessionToken) async throws {
@@ -210,6 +232,23 @@ public struct MattermostAPIClient: Sendable {
     return values ?? []
   }
 
+  /// One name-sorted page of the server's custom emoji.
+  public func listEmoji(page: Int, perPage: Int = 200, token: SessionToken) async throws
+    -> [MattermostEmoji]
+  {
+    guard page >= 0, (1...200).contains(perPage) else { throw APIError.invalidConfiguration }
+    let values: [MattermostEmoji]? = try decode(
+      await send(
+        .listEmoji, path: ["emoji"],
+        query: [
+          URLQueryItem(name: "page", value: String(page)),
+          URLQueryItem(name: "per_page", value: String(perPage)),
+          URLQueryItem(name: "sort", value: "name"),
+        ], token: token))
+    guard (values?.count ?? 0) <= perPage else { throw APIError.decodingFailed }
+    return values ?? []
+  }
+
   public func channelMemberships(teamID: String, token: SessionToken) async throws
     -> [NavigationMembership]
   {
@@ -225,6 +264,19 @@ public struct MattermostAPIClient: Sendable {
       await send(
         .usersByIDs, path: ["users", "ids"], token: token,
         body: encode(ids)))
+  }
+
+  /// Group conversation names list member usernames; this resolves them to profiles.
+  public func users(usernames: [String], token: SessionToken) async throws -> [MattermostUser] {
+    guard !usernames.isEmpty, usernames.count <= 200 else {
+      throw APIError.invalidConfiguration
+    }
+    let users: [MattermostUser] = try decode(
+      await send(
+        .usersByUsernames, path: ["users", "usernames"], token: token,
+        body: encode(usernames)))
+    guard users.count <= usernames.count else { throw APIError.decodingFailed }
+    return users
   }
 
   /// Includes teamless direct/group conversations. The server streams a complete membership list.
@@ -288,6 +340,49 @@ public struct MattermostAPIClient: Sendable {
     return statuses
   }
 
+  public func userStatus(userID: String, token: SessionToken) async throws -> UserStatusRecord {
+    let record: UserStatusRecord = try decode(
+      await send(.userStatus, path: ["users", userID, "status"], token: token))
+    guard record.userID == userID else { throw APIError.decodingFailed }
+    return record
+  }
+
+  /// `dndEnds` applies only to Do Not Disturb; other statuses never send an end time.
+  public func setStatus(
+    _ availability: UserAvailability, userID: String, dndEnds: Date? = nil, token: SessionToken
+  ) async throws -> UserStatusRecord {
+    var body = UserStatusRecord(userID: userID, status: availability.rawValue)
+    if availability == .dnd, let dndEnds {
+      body.dndEndTime = Int64(dndEnds.timeIntervalSince1970)
+    }
+    let record: UserStatusRecord = try decode(
+      await send(.setStatus, path: ["users", userID, "status"], token: token, body: encode(body)))
+    guard record.userID == userID else { throw APIError.decodingFailed }
+    return record
+  }
+
+  /// The signed-in user's custom status, nil when none is set.
+  public func customStatus(token: SessionToken) async throws -> CustomStatus? {
+    let profile: UserStatusProfile = try decode(
+      await send(.currentUser, path: ["users", "me"], token: token))
+    guard !profile.id.isEmpty else { throw APIError.invalidResponse }
+    return profile.customStatus
+  }
+
+  public func setCustomStatus(_ status: CustomStatus, userID: String, token: SessionToken)
+    async throws
+  {
+    guard !status.isEmpty else { throw APIError.invalidConfiguration }
+    _ = try await send(
+      .setCustomStatus, path: ["users", userID, "status", "custom"], token: token,
+      body: encode(status))
+  }
+
+  public func clearCustomStatus(userID: String, token: SessionToken) async throws {
+    _ = try await send(
+      .clearCustomStatus, path: ["users", userID, "status", "custom"], token: token)
+  }
+
   func encode(_ body: some Encodable) throws -> Data {
     do { return try JSONEncoder().encode(body) } catch { throw APIError.encodingFailed }
   }
@@ -308,7 +403,9 @@ public struct MattermostAPIClient: Sendable {
       APIOperation.login, .logout, .createPost, .editPost, .deletePost,
       .createDirectChannel, .createGroupChannel,
       .viewChannel, .addReaction, .removeReaction,
-      .leaveChannel, .savePreferences,
+      .leaveChannel, .savePreferences, .setStatus, .setCustomStatus, .clearCustomStatus,
+      .updateChannelNotifyProps, .addChannelMember, .removeChannelMember,
+      .updateChannelMemberRoles, .patchChannel, .updateChannelPrivacy,
     ].contains(
       operation)
     var request = URLRequest(
@@ -316,19 +413,30 @@ public struct MattermostAPIClient: Sendable {
       cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: requestTimeout)
     request.httpMethod =
       isRead
-        && ![.usersByIDs, .searchUsers, .userStatuses, .emojisByNames, .searchEmoji, .searchPosts]
-          .contains(
-            operation)
+        && ![
+          .usersByIDs, .usersByUsernames, .searchUsers, .userStatuses, .emojisByNames, .searchEmoji,
+          .searchPosts,
+        ]
+        .contains(
+          operation)
       ? "GET" : "POST"
-    if operation == .editPost || operation == .savePreferences { request.httpMethod = "PUT" }
-    if [.deletePost, .removeReaction, .leaveChannel].contains(operation) {
+    if [
+      .editPost, .savePreferences, .setStatus, .setCustomStatus, .updateChannelNotifyProps,
+      .updateChannelMemberRoles, .patchChannel, .updateChannelPrivacy,
+    ]
+    .contains(operation) {
+      request.httpMethod = "PUT"
+    }
+    if [.deletePost, .removeReaction, .leaveChannel, .removeChannelMember, .clearCustomStatus]
+      .contains(operation)
+    {
       request.httpMethod = "DELETE"
     }
     request.httpShouldHandleCookies = false
     request.setValue(
       operation == .avatar || operation == .teamIcon
         ? "image/png"
-        : operation == .emojiImage
+        : operation == .emojiImage || operation == .postIcon
           ? "image/png,image/gif,image/jpeg,image/webp" : "application/json",
       forHTTPHeaderField: "Accept")
     if let token { request.setValue("Bearer " + token.value, forHTTPHeaderField: "Authorization") }

@@ -1,6 +1,21 @@
 import Foundation
 
+/// One emoji picker group, using the primary gemoji alias for each glyph in Unicode order.
+public struct EmojiCategory: Decodable, Equatable, Sendable {
+  public let name: String
+  public let emoji: [String]
+}
+
 public enum MessageInline {
+  /// Standard emoji groups in Mattermost picker order.
+  public static let emojiCategories: [EmojiCategory] = {
+    guard let url = Bundle.module.url(forResource: "emoji-categories", withExtension: "json"),
+      let data = try? Data(contentsOf: url),
+      let values = try? JSONDecoder().decode([EmojiCategory].self, from: data)
+    else { return [] }
+    return values
+  }()
+
   public static let emoji: [String: String] = {
     guard let url = Bundle.module.url(forResource: "emoji", withExtension: "json"),
       let data = try? Data(contentsOf: url),
@@ -15,6 +30,36 @@ public enum MessageInline {
     }
     return values
   }()
+
+  // Mattermost skin-tone suffixes; longer suffixes first so "medium_light" wins over "light".
+  private static let skinTones: [(suffix: String, modifier: Unicode.Scalar)] = [
+    ("_medium_light_skin_tone", "\u{1F3FC}"),
+    ("_medium_dark_skin_tone", "\u{1F3FE}"),
+    ("_light_skin_tone", "\u{1F3FB}"),
+    ("_medium_skin_tone", "\u{1F3FD}"),
+    ("_dark_skin_tone", "\u{1F3FF}"),
+  ]
+
+  /// Resolves a Mattermost emoji name, including skin-tone variants such as
+  /// `ok_hand_light_skin_tone`, to its Unicode glyph.
+  public static func glyph(named name: String) -> String? {
+    if let value = emoji[name] { return value }
+    guard let tone = skinTones.first(where: { name.hasSuffix($0.suffix) }),
+      let base = emoji[String(name.dropLast(tone.suffix.count))]
+    else { return nil }
+    var scalars = Array(base.unicodeScalars)
+    guard let index = scalars.firstIndex(where: \.properties.isEmojiModifierBase) else {
+      return nil
+    }
+    // The modifier replaces any presentation selector that follows the base.
+    if index + 1 < scalars.count, scalars[index + 1] == "\u{FE0F}" {
+      scalars.remove(at: index + 1)
+    }
+    scalars.insert(tone.modifier, at: index + 1)
+    var result = ""
+    result.unicodeScalars.append(contentsOf: scalars)
+    return result
+  }
 
   private static let aliasExpression = try? NSRegularExpression(
     pattern: #":[a-zA-Z0-9_+\-]{1,64}:"#)
@@ -53,7 +98,7 @@ public enum MessageInline {
     for match in matches(aliasExpression, plain).reversed() {
       guard let range = Range(match.range, in: plain),
         let target = Range(range, in: result), isProse(result[target]),
-        let replacement = emoji[String(plain[range].dropFirst().dropLast())]
+        let replacement = glyph(named: String(plain[range].dropFirst().dropLast()))
       else { continue }
       var value = AttributedString(replacement)
       value.mergeAttributes(result[target].runs.first?.attributes ?? AttributeContainer())

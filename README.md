@@ -60,7 +60,7 @@ SSO browser flows are not supported yet.
 The session token and account identity are stored in macOS Keychain; passwords
 and MFA codes are never saved. On reopening, the app verifies the saved session
 with the server. An expired session requires signing in to the same account.
-Sign out before switching accounts. Sign-out removes local credentials and
+Sign out (Settings → Account) before switching accounts. Sign-out removes local credentials and
 attempts server revocation; if offline, server revocation cannot be confirmed.
 
 Choose a team, then a channel or direct message after signing in. Use

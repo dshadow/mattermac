@@ -5,12 +5,14 @@ public enum APIOperation: String, Sendable {
   case leaveChannel, preferences, savePreferences
   case fileInfo, fileConfiguration
   case login, logout, currentUser, teams, channels, channelPosts, createPost, postReactions
-  case channelMemberships, usersByIDs, avatar, teamIcon, viewChannel
+  case channelMemberships, usersByIDs, usersByUsernames, avatar, teamIcon, viewChannel
   case editPost, deletePost, clientConfiguration, threadPosts
-  case emojisByNames, emojiImage
-  case addReaction, removeReaction, searchEmoji
+  case emojisByNames, emojiImage, postIcon
+  case addReaction, removeReaction, searchEmoji, listEmoji
   case allChannels, channelMember, searchUsers, createDirectChannel, createGroupChannel,
-    userStatuses
+    userStatuses, userStatus, setStatus, setCustomStatus, clearCustomStatus,
+    updateChannelNotifyProps, channelMembers, addChannelMember, removeChannelMember,
+    updateChannelMemberRoles, patchChannel, updateChannelPrivacy, pinnedPosts
 }
 
 /// Fixed operation names and numeric metadata only. No account or server identifiers.

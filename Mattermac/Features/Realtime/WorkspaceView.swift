@@ -6,10 +6,17 @@ struct WorkspaceView: View {
   let user: MattermostUser?
   let serverAddress: String
   @AppStorage("showTeamLabels") private var showTeamLabels = false
+  @AppStorage("trustedIconDomains") private var trustedIconDomainsText = ""
   @AppStorage private var favoriteChannelIDsData: Data
+  /// Last opened channel or conversation per team, scoped like favorites.
+  @AppStorage private var lastChannelByTeamData: Data
   @State private var selectedTeamID: String?
   @State private var columnVisibility: NavigationSplitViewVisibility = .all
   @State private var showingNewConversation = false
+  @State private var membersChannel: MattermostChannel?
+  @State private var settingsChannel: MattermostChannel?
+  /// Each conversation opens with its header collapsed.
+  @State private var isHeaderExpanded = false
   @State private var showingSearch = false
   @State private var channelQuery = ""
   @FocusState private var focus: WorkspaceFocus?
@@ -22,6 +29,7 @@ struct WorkspaceView: View {
     let account = [serverAddress, user?.id ?? ""]
     let key = (try? JSONEncoder().encode(account))?.base64EncodedString() ?? ""
     _favoriteChannelIDsData = AppStorage(wrappedValue: Data(), "favoriteChannelIDs.\(key)")
+    _lastChannelByTeamData = AppStorage(wrappedValue: Data(), "lastChannelByTeam.\(key)")
   }
 
   private var favoriteChannelIDs: Set<String> {
@@ -36,6 +44,11 @@ struct WorkspaceView: View {
       + NavigationSnapshot.recentConversations(visible.filter { $0.type == "D" || $0.type == "G" })
   }
 
+  private func title(for channel: MattermostChannel) -> String {
+    realtime.navigation.title(
+      for: channel, currentUserID: user?.id ?? "", currentUsername: user?.username ?? "")
+  }
+
   private var selectedChannel: MattermostChannel? {
     channels.first { $0.id == realtime.synchronization.selectedChannelID }
   }
@@ -44,7 +57,7 @@ struct WorkspaceView: View {
     let query = channelQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     return channels.filter {
       query.isEmpty || $0.name.localizedStandardContains(query)
-        || realtime.navigation.title(for: $0, currentUserID: user?.id ?? "")
+        || title(for: $0)
           .localizedStandardContains(query)
     }
   }
@@ -131,27 +144,6 @@ struct WorkspaceView: View {
             }
           }
         }
-        Divider()
-        VStack(spacing: 4) {
-          Image(systemName: "person.crop.square.fill")
-            .resizable()
-            .scaledToFit()
-            .frame(width: 40, height: 40)
-            .foregroundStyle(.secondary)
-            .clipShape(RoundedRectangle(cornerRadius: 4))
-          if showTeamLabels {
-            Text(user?.username ?? "Signed in")
-              .font(.caption)
-              .foregroundStyle(.secondary)
-              .lineLimit(1)
-              .frame(maxWidth: 65)
-          }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(12)
-        .help(user?.username ?? "Signed in")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(user?.username ?? "Signed in")
       }
       .navigationSplitViewColumnWidth(65)
     } content: {
@@ -181,11 +173,15 @@ struct WorkspaceView: View {
             let items = filteredChannels.filter { group.contains($0, favoriteIDs: favorites) }
             Section(group.rawValue) {
               ForEach(items) { channel in
+                let peer = peerID(for: channel)
                 ChannelSidebarRow(
+                  realtime: realtime,
                   channel: channel,
-                  title: realtime.navigation.title(for: channel, currentUserID: user?.id ?? ""),
+                  title: title(for: channel),
                   badge: realtime.navigation.badges[channel.id],
-                  presence: presence(for: channel)
+                  presence: presence(for: channel),
+                  peerID: peer,
+                  customStatus: customStatus(for: peer)
                 )
                 .equatable()
                 .tag(channel.id)
@@ -238,31 +234,100 @@ struct WorkspaceView: View {
       }
       .navigationSplitViewColumnWidth(min: 180, ideal: 240, max: 360)
     } detail: {
-      if let selectedChannel {
-        VStack(spacing: 0) {
-          HStack {
-            Text(realtime.navigation.title(for: selectedChannel, currentUserID: user?.id ?? ""))
-              .font(.title2).lineLimit(1)
-            Spacer()
+      Group {
+        if let selectedChannel {
+          VStack(spacing: 0) {
+            HStack(spacing: 8) {
+              let isFavorite = favoriteChannelIDs.contains(selectedChannel.id)
+              Button {
+                toggleFavorite(selectedChannel.id)
+              } label: {
+                Image(systemName: isFavorite ? "star.fill" : "star")
+                  .foregroundStyle(isFavorite ? Color.yellow : Color.secondary)
+                  .font(.title3)
+              }
+              .buttonStyle(.plain)
+              .help(isFavorite ? "Remove from Favorites" : "Add to Favorites")
+              .accessibilityLabel(isFavorite ? "Remove from Favorites" : "Add to Favorites")
+              // Direct and group conversations have no editable name, header, or privacy.
+              if selectedChannel.type == "O" || selectedChannel.type == "P" {
+                Button {
+                  settingsChannel = selectedChannel
+                } label: {
+                  Text(title(for: selectedChannel))
+                    .font(.title2).lineLimit(1)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Channel Settings")
+                .accessibilityHint("Opens channel settings")
+                .layoutPriority(1)
+              } else {
+                Text(title(for: selectedChannel))
+                  .font(.title2).lineLimit(1)
+                  .layoutPriority(1)
+              }
+              let isMuted = realtime.navigation.badges[selectedChannel.id]?.muted == true
+              Button {
+                Task { await realtime.setChannelMuted(!isMuted, channelID: selectedChannel.id) }
+              } label: {
+                Image(systemName: isMuted ? "bell.slash" : "bell")
+                  .foregroundStyle(.secondary)
+                  .font(.title3)
+              }
+              .buttonStyle(.plain)
+              .disabled(
+                realtime.state != .connected
+                  || realtime.pendingChannelActions.contains(selectedChannel.id)
+              )
+              .help(isMuted ? "Unmute Channel" : "Mute Channel")
+              .accessibilityLabel(isMuted ? "Unmute Channel" : "Mute Channel")
+              // Direct and group conversations have a fixed membership.
+              if selectedChannel.type != "D" && selectedChannel.type != "G" {
+                Button {
+                  membersChannel = selectedChannel
+                } label: {
+                  Image(systemName: "person.2")
+                    .foregroundStyle(.secondary)
+                    .font(.title3)
+                }
+                .buttonStyle(.plain)
+                .disabled(realtime.state != .connected)
+                .help("Channel Members")
+                .accessibilityLabel("Channel Members")
+              }
+              PinnedMessagesButton(realtime: realtime, channelID: selectedChannel.id)
+              ChannelHeaderLine(
+                header: selectedChannel.header ?? "", isExpanded: $isHeaderExpanded)
+              Spacer(minLength: 0)
+            }
+            .padding()
+            if isHeaderExpanded, let header = selectedChannel.header {
+              ChannelHeaderBlock(header: header)
+                .padding([.horizontal, .bottom])
+            }
+            Divider()
+            RealtimeView(realtime: realtime).padding()
           }
-          .padding()
-          Divider()
-          RealtimeView(realtime: realtime).padding()
+        } else {
+          ContentUnavailableView(
+            "Select a conversation", systemImage: "bubble.left.and.bubble.right",
+            description: Text("Choose a channel or direct message from the sidebar."))
         }
-      } else {
-        ContentUnavailableView(
-          "Select a conversation", systemImage: "bubble.left.and.bubble.right",
-          description: Text("Choose a channel or direct message from the sidebar."))
       }
+      // Scoped to the detail column so items align with the message list, not the window.
+      .toolbar { workspaceToolbar }
     }
     .navigationTitle("Mattermac")
-    .toolbar {
-      Button("Search messages", systemImage: "magnifyingglass") { showingSearch = true }
-      Button("New conversation", systemImage: "square.and.pencil") {
-        showingNewConversation = true
-      }
-      .keyboardShortcut("n", modifiers: [.command, .shift])
-      Button("Reconnect", systemImage: "arrow.clockwise") { realtime.retry() }
+    // The window title would sit between the account controls and the actions.
+    .toolbar(removing: .title)
+    .sheet(item: $settingsChannel) { channel in
+      ChannelSettingsView(session: realtime.channelSettings, channel: channel)
+    }
+    .sheet(item: $membersChannel) { channel in
+      ChannelMembersView(
+        session: realtime.channelMembers, channelID: channel.id,
+        title: title(for: channel))
     }
     .sheet(isPresented: $showingNewConversation) {
       NewConversationView(session: realtime.directMessages)
@@ -288,8 +353,28 @@ struct WorkspaceView: View {
     )
     .onChange(of: realtime.synchronization.selectedChannelID, initial: true) { _, _ in
       alignTeam()
+      rememberSelection()
+      isHeaderExpanded = false
     }
     .onChange(of: realtime.navigation.teams) { _, _ in alignTeam() }
+    .onChange(of: trustedIconDomainsText, initial: true) { _, text in
+      realtime.trustedIconDomains = TrustedIconDomains.parse(text)
+    }
+  }
+
+  /// Account and status on the leading edge; workspace actions on the trailing edge.
+  @ToolbarContentBuilder private var workspaceToolbar: some ToolbarContent {
+    ToolbarItem(placement: .navigation) {
+      AccountStatusView(realtime: realtime, user: user)
+    }
+    ToolbarItemGroup(placement: .primaryAction) {
+      Button("Search messages", systemImage: "magnifyingglass") { showingSearch = true }
+      Button("New conversation", systemImage: "square.and.pencil") {
+        showingNewConversation = true
+      }
+      .keyboardShortcut("n", modifiers: [.command, .shift])
+      Button("Reconnect", systemImage: "arrow.clockwise") { realtime.retry() }
+    }
   }
 
   private func alignTeam() {
@@ -304,19 +389,53 @@ struct WorkspaceView: View {
   }
 
   private func presence(for channel: MattermostChannel) -> String? {
-    guard channel.type == "D", realtime.state == .connected,
-      let peer = channel.name.components(separatedBy: "__").first(where: { $0 != user?.id })
-    else { return nil }
-    return realtime.synchronization.statuses[peer] ?? realtime.navigation.statuses[peer]
+    peerID(for: channel).flatMap(realtime.presence(for:))
+  }
+
+  /// The other participant of a direct message; the signed-in user for a self conversation.
+  private func peerID(for channel: MattermostChannel) -> String? {
+    guard channel.type == "D" else { return nil }
+    let ids = channel.name.components(separatedBy: "__").filter { !$0.isEmpty }
+    guard ids.count == 2 else { return nil }
+    return ids.first { $0 != user?.id } ?? user?.id
+  }
+
+  private func customStatus(for userID: String?) -> CustomStatus? {
+    guard let userID else { return nil }
+    if userID == user?.id { return realtime.status.visibleCustomStatus }
+    let profile = realtime.authors[userID] ?? realtime.navigation.users[userID]
+    return profile?.visibleCustomStatus()
   }
 
   private func selectTeam(_ id: String?) {
     guard let id, id != selectedTeamID else { return }
     selectedTeamID = id
     channelQuery = ""
-    if let channel = realtime.synchronization.channels.first(where: { $0.teamID == id }) {
+    let available = realtime.synchronization.channels
+    // Restore the team's last channel or conversation while it is still joined.
+    if let remembered = lastChannelByTeam[id],
+      let channel = available.first(where: { $0.id == remembered }),
+      channel.teamID == id || channel.type == "D" || channel.type == "G"
+    {
+      realtime.selectChannel(channel.id)
+    } else if let channel = available.first(where: { $0.teamID == id }) {
       realtime.selectChannel(channel.id)
     }
+  }
+
+  private var lastChannelByTeam: [String: String] {
+    (try? JSONDecoder().decode([String: String].self, from: lastChannelByTeamData)) ?? [:]
+  }
+
+  private func rememberSelection() {
+    guard let teamID = selectedTeamID, let channelID = realtime.synchronization.selectedChannelID,
+      let channel = realtime.synchronization.channels.first(where: { $0.id == channelID }),
+      channel.teamID == teamID || channel.type == "D" || channel.type == "G"
+    else { return }
+    var values = lastChannelByTeam
+    guard values[teamID] != channelID else { return }
+    values[teamID] = channelID
+    if let data = try? JSONEncoder().encode(values) { lastChannelByTeamData = data }
   }
 
   private func moveChannel(by offset: Int) {
@@ -343,14 +462,19 @@ struct WorkspaceView: View {
 private enum WorkspaceFocus: Hashable { case teams, channels, channelSearch }
 
 private struct ChannelSidebarRow: View, Equatable {
+  /// Not compared: the avatar and emoji views observe it on their own.
+  let realtime: RealtimeSession
   let channel: MattermostChannel
   let title: String
   let badge: NavigationBadge?
   let presence: String?
+  let peerID: String?
+  let customStatus: CustomStatus?
 
   nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
     lhs.channel.id == rhs.channel.id && lhs.channel.type == rhs.channel.type
       && lhs.title == rhs.title && lhs.badge == rhs.badge && lhs.presence == rhs.presence
+      && lhs.peerID == rhs.peerID && lhs.customStatus == rhs.customStatus
   }
 
   private var symbol: String {
@@ -363,16 +487,32 @@ private struct ChannelSidebarRow: View, Equatable {
   }
 
   var body: some View {
-    HStack {
-      Label(title, systemImage: badge?.muted == true ? "bell.slash" : symbol).lineLimit(1)
-        .fontWeight(badge?.unread == true ? .semibold : .regular)
-        .help(badge?.muted == true ? "Muted: mentions only" : title)
+    HStack(spacing: 4) {
+      Label {
+        HStack(spacing: 4) {
+          Text(title).lineLimit(1)
+          if let customStatus, !customStatus.emoji.isEmpty {
+            let label = customStatus.text.isEmpty ? customStatus.emoji : customStatus.text
+            ReactionEmojiView(name: customStatus.emoji, store: realtime.messageEmoji, size: 13)
+              .help(label)
+              .accessibilityLabel("Custom status: \(label)")
+          }
+        }
+      } icon: {
+        if let peerID {
+          AccountAvatarView(realtime: realtime, userID: peerID, size: 18)
+            .overlay(alignment: .bottomTrailing) { presenceDot }
+        } else {
+          Image(systemName: badge?.muted == true ? "bell.slash" : symbol)
+        }
+      }
+      .fontWeight(badge?.unread == true ? .semibold : .regular)
+      .help(badge?.muted == true ? "Muted: mentions only" : title)
       Spacer(minLength: 4)
-      if let presence {
-        Image(systemName: presence == "online" ? "circle.fill" : "circle")
-          .font(.system(size: 7))
-          .foregroundStyle(presence == "online" ? Color.green : Color.secondary)
-          .help(presence).accessibilityLabel("Presence: \(presence)")
+      // Direct messages show the avatar as their icon, so muting is marked here instead.
+      if peerID != nil, badge?.muted == true {
+        Image(systemName: "bell.slash").font(.caption).foregroundStyle(.secondary)
+          .help("Muted: mentions only").accessibilityLabel("Muted")
       }
       if let badge,
         max(badge.mentions, conversationCount(badge)) > 0
@@ -386,6 +526,10 @@ private struct ChannelSidebarRow: View, Equatable {
           .accessibilityLabel("Unread")
       }
     }
+  }
+
+  @ViewBuilder private var presenceDot: some View {
+    if let presence { PresenceDot(presence: presence).offset(x: 2, y: 2) }
   }
 
   private func conversationCount(_ badge: NavigationBadge) -> Int {

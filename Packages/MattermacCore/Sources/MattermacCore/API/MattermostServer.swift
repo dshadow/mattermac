@@ -34,6 +34,36 @@ public struct MattermostServer: Sendable {
     return url
   }
 
+  /// API path segments for a reference on this server, or nil for any other origin.
+  /// Relative references resolve against the server; queries and fragments are dropped.
+  public func apiPath(for reference: String) -> [String]? {
+    // Reject dot segments before URL resolution can normalize them away.
+    let rawPath = reference.split(separator: "?", maxSplits: 1).first ?? ""
+    guard !reference.unicodeScalars.contains(where: { $0.value < 33 }),
+      !rawPath.split(separator: "/").contains(where: {
+        $0 == "." || $0 == ".." || $0.lowercased().contains("%2e")
+      }),
+      let url = URL(string: reference, relativeTo: baseURL)?.absoluteURL,
+      let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+      let base = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
+      components.scheme?.lowercased() == base.scheme?.lowercased(),
+      components.host?.lowercased() == base.host?.lowercased(),
+      components.port == base.port, components.user == nil, components.password == nil
+    else { return nil }
+    var prefix = base.percentEncodedPath
+    while prefix.hasSuffix("/") { prefix.removeLast() }
+    let path = components.percentEncodedPath
+    guard path.hasPrefix(prefix + "/api/v4/") else { return nil }
+    let segments = path.dropFirst(prefix.count + 8).split(
+      separator: "/", omittingEmptySubsequences: false
+    )
+    .map(String.init)
+    guard !segments.isEmpty, segments.count <= 8, segments.allSatisfy(Self.isIdentifier) else {
+      return nil
+    }
+    return segments
+  }
+
   private static func isIdentifier(_ value: String) -> Bool {
     !value.isEmpty
       && value.utf8.allSatisfy {

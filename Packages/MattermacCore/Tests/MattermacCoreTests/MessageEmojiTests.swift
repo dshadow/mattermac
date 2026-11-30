@@ -120,7 +120,7 @@ private func emojiClient(_ transport: EmojiTransport) throws -> MattermostAPICli
     await store.load((0..<16).map { "custom_\(batch)_\($0)" })
   }
   #expect(!store.images.isEmpty)
-  #expect(store.images.count <= 64)
+  #expect(store.images.count <= 256)
   #expect(store.images.values.reduce(0) { $0 + $1.count } <= 4_194_304)
   let oversized = try emojiClient(EmojiTransport(size: 1_048_577))
   await #expect(throws: APIError.decodingFailed) {

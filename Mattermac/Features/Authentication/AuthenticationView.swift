@@ -4,7 +4,6 @@ import SwiftUI
 struct AuthenticationView: View {
   let session: AuthenticationSession
   @Environment(\.scenePhase) private var scenePhase
-  @State private var confirmingLogout = false
 
   var body: some View {
     Group {
@@ -41,30 +40,11 @@ struct AuthenticationView: View {
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .toolbar {
-      if session.phase != .starting && session.phase != .signedOut {
-        Button("Sign Out", systemImage: "rectangle.portrait.and.arrow.right") {
-          if session.logoutNeedsConfirmation {
-            confirmingLogout = true
-          } else {
-            Task { await session.logout() }
-          }
-        }
-        .disabled(session.isBusy)
+      // Signed-in accounts sign out from Settings; recovery screens keep it at hand.
+      if ![.starting, .signedOut, .authenticated].contains(session.phase) {
+        SignOutButton(session: session)
       }
       if session.isBusy { ProgressView().controlSize(.small) }
-    }
-    .confirmationDialog(
-      "Discard unsent content and sign out?", isPresented: $confirmingLogout,
-      titleVisibility: .visible
-    ) {
-      Button("Discard and Sign Out", role: .destructive) {
-        Task { await session.logout(discardUnsent: true) }
-      }
-      Button("Cancel", role: .cancel) {}
-    } message: {
-      Text(
-        "This removes this account’s cache, drafts, pending messages and saved session. Downloaded files are kept."
-      )
     }
     .task { await session.start() }
     .task(id: session.phase) {

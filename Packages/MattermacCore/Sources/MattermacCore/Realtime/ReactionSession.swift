@@ -23,6 +23,7 @@ public struct ReactionSummary: Identifiable, Equatable, Sendable {
   private var token: SessionToken?
   private var generation = UUID()
   private var observed: Set<MattermostReaction> = []
+  private var catalog: [MattermostEmoji]?
   private var publish: (@MainActor (MattermostReaction, Bool, String) async throws -> Void)?
   private var expire: (@MainActor () -> Void)?
 
@@ -52,6 +53,7 @@ public struct ReactionSummary: Identifiable, Equatable, Sendable {
     cancelPending()
     client = nil
     token = nil
+    catalog = nil
     userID = nil
     publish = nil
     expire = nil
@@ -92,6 +94,28 @@ public struct ReactionSummary: Identifiable, Equatable, Sendable {
       } else {
         notices[post.id] = "Could not confirm reaction. Reconnect to refresh before retrying."
       }
+    }
+  }
+
+  /// Every custom emoji on the server, cached for this session. Bounded to 5,000 entries.
+  public func allCustomEmoji() async throws -> [MattermostEmoji] {
+    if let catalog { return catalog }
+    guard let client, let token else { return [] }
+    let current = generation
+    do {
+      var values: [MattermostEmoji] = []
+      for page in 0..<25 {
+        let batch = try await client.listEmoji(page: page, token: token)
+        guard generation == current, !Task.isCancelled else { throw CancellationError() }
+        values += batch
+        if batch.count < 200 { break }
+      }
+      catalog = values
+      return values
+    } catch {
+      guard generation == current, !Task.isCancelled else { throw CancellationError() }
+      if error as? APIError == .unauthorized { expire?() }
+      throw error
     }
   }
 

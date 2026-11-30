@@ -13,6 +13,8 @@ public struct ConversationNotification: Sendable, Equatable {
 @MainActor @Observable public final class NotificationSession {
   public private(set) var accountID: UUID?
   public private(set) var badgeCount = 0
+  /// Unmuted unread activity without a counted mention or direct message; shown as a dot.
+  public private(set) var hasUnread = false
   @ObservationIgnored public var deliver: ((ConversationNotification) -> Void)?
   @ObservationIgnored public var conversationVisible: ((String, String) -> Bool)?
   private var seen: Set<String> = []
@@ -47,6 +49,7 @@ public struct ConversationNotification: Sendable, Equatable {
   func stop() {
     accountID = nil
     badgeCount = 0
+    hasUnread = false
     seen = []
     order = []
     pending = []
@@ -74,6 +77,10 @@ public struct ConversationNotification: Sendable, Equatable {
         channel.type == "D" || channel.type == "G"
         ? max(badge.messages, badge.mentions) : badge.mentions
       return min(9999, total + min(9999, max(0, count)))
+    }
+    hasUnread = channels.contains { channel in
+      guard let badge = navigation.badges[channel.id], !badge.muted else { return false }
+      return badge.unread
     }
     ready = true
     let queued = pending

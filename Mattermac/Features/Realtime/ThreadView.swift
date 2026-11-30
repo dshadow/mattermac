@@ -3,11 +3,15 @@ import SwiftUI
 
 struct ThreadView: View {
   let realtime: RealtimeSession
+  let thread: ThreadSession
+  /// Separate thread windows hide the pop-out button and close their window instead.
+  var detached = false
   @Environment(\.scenePhase) private var scenePhase
   @State private var reader = UUID()
   @State private var deleting: MattermostPost?
   @State private var nearBottom = true
-  private var thread: ThreadSession { realtime.thread }
+  @Environment(\.openWindow) private var openWindow
+  @Environment(\.dismissWindow) private var dismissWindow
 
   var body: some View {
     VStack(spacing: 0) {
@@ -16,8 +20,19 @@ struct ThreadView: View {
         Spacer()
         Button("Latest replies", systemImage: "arrow.clockwise") { latest() }
           .labelStyle(.iconOnly).disabled(thread.isLoading)
-        Button("Close thread", systemImage: "xmark") { thread.close() }
-          .labelStyle(.iconOnly)
+        if !detached {
+          Button("Open thread in new window", systemImage: "macwindow.badge.plus") {
+            Task {
+              if let rootID = await realtime.detachThread() {
+                openWindow(id: ThreadWindowView.windowID, value: rootID)
+              }
+            }
+          }
+          .labelStyle(.iconOnly).help("Open thread in new window")
+          .disabled(thread.root == nil)
+          Button("Close thread", systemImage: "xmark") { thread.close() }
+            .labelStyle(.iconOnly)
+        }
       }.padding()
       Divider()
       if let notice = thread.notice {
@@ -119,7 +134,10 @@ struct ThreadView: View {
       avatar: realtime.avatars[post.userID],
       reactions: thread.reactions.filter { $0.postID == post.id }, emoji: realtime.messageEmoji,
       reactionSession: realtime.reactions, reactionsEnabled: realtime.state == .connected,
-      attachments: thread.composition.attachments
+      attachments: thread.composition.attachments,
+      postIcon: post.overrideIconURL.flatMap { realtime.postIcons[$0] },
+      loadPostIcon: realtime.loadPostIcon,
+      presence: realtime.presence(for: post.userID)
     )
     .contextMenu {
       Button("Copy message") {

@@ -63,7 +63,10 @@ import os
     guard let realtime else { return .terminateNow }
     Task { @MainActor in
       let channelSaved = await realtime.composition.flushDraft()
-      let threadSaved = await realtime.thread.composition.flushDraft()
+      var threadSaved = await realtime.thread.composition.flushDraft()
+      for detached in realtime.detachedThreads.values {
+        threadSaved = await detached.composition.flushDraft() && threadSaved
+      }
       if channelSaved && threadSaved {
         sender.reply(toApplicationShouldTerminate: true)
       } else {

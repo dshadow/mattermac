@@ -64,11 +64,18 @@ struct MattermacApp: App {
           .disabled(session.phase != .authenticated || session.isBusy)
       }
     }
+    WindowGroup("Thread", id: ThreadWindowView.windowID, for: String.self) { $rootID in
+      ThreadWindowView(realtime: session.realtime, rootID: rootID)
+    }
+    .defaultSize(width: 520, height: 640)
+    // Detached sessions live in memory only; restored windows would have nothing to show.
+    .restorationBehavior(.disabled)
     Settings {
       CacheSettingsView(
         persistence: persistence,
         activeChannelID: session.realtime?.synchronization.selectedChannelID,
-        notifications: lifecycle.notifications)
+        notifications: lifecycle.notifications,
+        realtime: session.realtime, session: session)
     }
   }
 }

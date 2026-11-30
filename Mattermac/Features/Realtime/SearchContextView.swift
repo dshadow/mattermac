@@ -4,6 +4,7 @@ import SwiftUI
 /// A separate historical window avoids changing the channel synchronization checkpoint.
 struct SearchContextView: View {
   let realtime: RealtimeSession
+  @Environment(\.openWindow) private var openWindow
 
   var body: some View {
     VStack(spacing: 8) {
@@ -24,9 +25,12 @@ struct SearchContextView: View {
                   post: post, grouped: false, author: realtime.authors[post.userID],
                   avatar: realtime.avatars[post.userID], reactions: [],
                   emoji: realtime.messageEmoji,
-                  attachments: realtime.composition.attachments)
+                  attachments: realtime.composition.attachments,
+                  postIcon: post.overrideIconURL.flatMap { realtime.postIcons[$0] },
+                  loadPostIcon: realtime.loadPostIcon,
+                  presence: realtime.presence(for: post.userID))
                 if !post.isSystem {
-                  Button("Open thread") { realtime.thread.open(post) }
+                  Button("Open thread") { openThread(post) }
                     .buttonStyle(.link)
                 }
               }
@@ -48,4 +52,6 @@ struct SearchContextView: View {
       }
     }
   }
+
+  private func openThread(_ post: MattermostPost) { openWindow.thread(post, in: realtime) }
 }

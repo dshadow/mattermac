@@ -56,6 +56,23 @@ public struct MattermostUser: Codable, Sendable, Equatable, Identifiable {
   public let mfaActive: Bool?
   public var notifyProps: [String: String]? = nil
   public var deleteAt: Int64? = nil
+  /// Space-separated system roles, such as `system_user system_admin`.
+  public var roles: String? = nil
+  /// From `props.customStatus`; other props are not retained.
+  public var customStatus: CustomStatus? = nil
+
+  /// First and last name when set, otherwise `@username`; deactivated users are labelled.
+  public var displayName: String {
+    if (deleteAt ?? 0) > 0 { return "Deactivated user" }
+    let full = [firstName, lastName].compactMap { $0?.trimmingCharacters(in: .whitespaces) }
+      .filter { !$0.isEmpty }.joined(separator: " ")
+    return full.isEmpty ? "@" + username : full
+  }
+
+  /// The custom status unless it has expired.
+  public func visibleCustomStatus(now: Date = Date()) -> CustomStatus? {
+    customStatus.flatMap { $0.isExpired(now: now) ? nil : $0 }
+  }
 
   enum CodingKeys: String, CodingKey {
     case id, username
@@ -64,6 +81,50 @@ public struct MattermostUser: Codable, Sendable, Equatable, Identifiable {
     case mfaActive = "mfa_active"
     case notifyProps = "notify_props"
     case deleteAt = "delete_at"
+    case roles, props
+  }
+
+  private struct PropsKeys: CodingKey {
+    var stringValue: String
+    var intValue: Int? { nil }
+    init?(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { nil }
+    static let customStatus = PropsKeys(stringValue: "customStatus")!
+  }
+}
+
+extension MattermostUser {
+  public init(from decoder: any Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    id = try container.decode(String.self, forKey: .id)
+    username = try container.decode(String.self, forKey: .username)
+    firstName = try container.decodeIfPresent(String.self, forKey: .firstName)
+    lastName = try container.decodeIfPresent(String.self, forKey: .lastName)
+    mfaActive = try container.decodeIfPresent(Bool.self, forKey: .mfaActive)
+    notifyProps = try container.decodeIfPresent([String: String].self, forKey: .notifyProps)
+    deleteAt = try container.decodeIfPresent(Int64.self, forKey: .deleteAt)
+    roles = try container.decodeIfPresent(String.self, forKey: .roles)
+    // Props hold arbitrary JSON; a malformed custom status never fails the user.
+    let props = try? container.nestedContainer(keyedBy: PropsKeys.self, forKey: .props)
+    customStatus = CustomStatus.fromProp(
+      (try? props?.decodeIfPresent(String.self, forKey: .customStatus)) ?? nil)
+  }
+
+  public func encode(to encoder: any Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(id, forKey: .id)
+    try container.encode(username, forKey: .username)
+    try container.encodeIfPresent(firstName, forKey: .firstName)
+    try container.encodeIfPresent(lastName, forKey: .lastName)
+    try container.encodeIfPresent(mfaActive, forKey: .mfaActive)
+    try container.encodeIfPresent(notifyProps, forKey: .notifyProps)
+    try container.encodeIfPresent(deleteAt, forKey: .deleteAt)
+    try container.encodeIfPresent(roles, forKey: .roles)
+    if let customStatus {
+      var props = container.nestedContainer(keyedBy: PropsKeys.self, forKey: .props)
+      let json = String(decoding: try JSONEncoder().encode(customStatus), as: UTF8.self)
+      try props.encode(json, forKey: .customStatus)
+    }
   }
 }
 
@@ -87,9 +148,11 @@ public struct MattermostChannel: Codable, Sendable, Equatable, Identifiable {
   public let type: String
   public var totalMsgCount: Int? = nil
   public var lastPostAt: Int64? = nil
+  /// Markdown purpose line shown above the timeline; empty or absent when unset.
+  public var header: String? = nil
 
   enum CodingKeys: String, CodingKey {
-    case id, name, type
+    case id, name, type, header
     case teamID = "team_id"
     case displayName = "display_name"
     case totalMsgCount = "total_msg_count"
@@ -114,10 +177,36 @@ public struct MattermostPost: Codable, Sendable, Equatable, Identifiable {
   public var pendingPostID: String? = nil
   public var replyCount: Int? = nil
   public var fileIDs: [String]? = nil
+  public var isPinned: Bool? = nil
 
   public var threadID: String { rootID.isEmpty ? id : rootID }
 
   public var isSystem: Bool { type?.hasPrefix("system_") == true }
+
+  /// Webhook and bot posts may carry a display name and icon. Like the Mattermost web app,
+  /// overrides from ordinary user posts are ignored so they cannot impersonate others.
+  public var isFromIntegration: Bool { props?.fromWebhook == true || props?.fromBot == true }
+
+  public var overrideUsername: String? {
+    guard isFromIntegration, !isSystem,
+      let value = props?.overrideUsername?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !value.isEmpty
+    else { return nil }
+    return String(value.prefix(64))
+  }
+
+  /// Message attachments that have something to display.
+  public var messageAttachments: [PostAttachment] {
+    (props?.attachments ?? []).filter(\.hasContent)
+  }
+
+  public var overrideIconURL: String? {
+    guard isFromIntegration, !isSystem,
+      let value = props?.overrideIconURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !value.isEmpty, value.utf8.count <= 2_048
+    else { return nil }
+    return value
+  }
 
   public init(
     id: String, userID: String, channelID: String, rootID: String, message: String,
@@ -143,6 +232,7 @@ public struct MattermostPost: Codable, Sendable, Equatable, Identifiable {
     case pendingPostID = "pending_post_id"
     case replyCount = "reply_count"
     case fileIDs = "file_ids"
+    case isPinned = "is_pinned"
     case editAt = "edit_at"
     case userID = "user_id"
     case channelID = "channel_id"
@@ -224,9 +314,61 @@ public struct CreatePost: Encodable, Sendable {
 }
 
 /// Retain only our opaque correlation marker, never arbitrary plugin properties.
+/// The subset of post props Mattermac reads. Unknown or malformed props never fail decoding.
 public struct PostCorrelation: Codable, Sendable, Equatable {
   public let clientID: String?
-  enum CodingKeys: String, CodingKey { case clientID = "mattermac_client_id" }
+  public var overrideUsername: String? = nil
+  public var overrideIconURL: String? = nil
+  public var fromWebhook: Bool = false
+  public var fromBot: Bool = false
+  public var attachments: [PostAttachment] = []
+
+  enum CodingKeys: String, CodingKey {
+    case clientID = "mattermac_client_id"
+    case overrideUsername = "override_username"
+    case overrideIconURL = "override_icon_url"
+    case fromWebhook = "from_webhook"
+    case fromBot = "from_bot"
+    case attachments
+  }
+
+  public init(
+    clientID: String?, overrideUsername: String? = nil, overrideIconURL: String? = nil,
+    fromWebhook: Bool = false, fromBot: Bool = false
+  ) {
+    self.clientID = clientID
+    self.overrideUsername = overrideUsername
+    self.overrideIconURL = overrideIconURL
+    self.fromWebhook = fromWebhook
+    self.fromBot = fromBot
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    clientID = try? container.decodeIfPresent(String.self, forKey: .clientID)
+    overrideUsername = try? container.decodeIfPresent(String.self, forKey: .overrideUsername)
+    overrideIconURL = try? container.decodeIfPresent(String.self, forKey: .overrideIconURL)
+    // Mattermost writes these flags as the string "true"; tolerate JSON booleans too.
+    func flag(_ key: CodingKeys) -> Bool {
+      if let value = try? container.decodeIfPresent(Bool.self, forKey: key) { return value }
+      return (try? container.decodeIfPresent(String.self, forKey: key)) == "true"
+    }
+    fromWebhook = flag(.fromWebhook)
+    fromBot = flag(.fromBot)
+    attachments = Array(
+      ((try? container.decodeIfPresent(Lenient<PostAttachment>.self, forKey: .attachments))?
+        .values ?? []).prefix(PostAttachment.maximumCount))
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encodeIfPresent(clientID, forKey: .clientID)
+    try container.encodeIfPresent(overrideUsername, forKey: .overrideUsername)
+    try container.encodeIfPresent(overrideIconURL, forKey: .overrideIconURL)
+    if fromWebhook { try container.encode("true", forKey: .fromWebhook) }
+    if fromBot { try container.encode("true", forKey: .fromBot) }
+    if !attachments.isEmpty { try container.encode(attachments, forKey: .attachments) }
+  }
 }
 
 struct EditPost: Encodable { let message: String }

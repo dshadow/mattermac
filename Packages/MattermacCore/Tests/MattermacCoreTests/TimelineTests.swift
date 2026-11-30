@@ -113,3 +113,30 @@ private func timelineEvent(_ name: String, post: MattermostPost) throws -> WebSo
   #expect(!MessagePresentation.groups(system, after: first))
   #expect(!MessagePresentation.groups(first, after: system))
 }
+
+@Test func daySeparatorsMarkTodayAndEarlierDates() throws {
+  var calendar = Calendar(identifier: .gregorian)
+  calendar.timeZone = try #require(TimeZone(identifier: "UTC"))
+  let locale = Locale(identifier: "en_US")
+  // 2026-11-30 12:00 UTC.
+  let now = Date(timeIntervalSince1970: 1_796_040_000)
+  let hour: Int64 = 3_600_000
+  func post(_ millis: Int64) -> MattermostPost {
+    MattermostPost(
+      id: "day", userID: "synthetic", channelID: "timeline", rootID: "", message: "Synthetic",
+      createAt: millis, updateAt: millis, deleteAt: 0, hasReactions: false)
+  }
+  func title(_ current: MattermostPost, _ previous: MattermostPost?) -> String? {
+    MessagePresentation.dayTitle(
+      current, after: previous, now: now, calendar: calendar, locale: locale)
+  }
+  let today = post(1_796_040_000_000)
+  let earlierToday = post(1_796_040_000_000 - 2 * hour)
+  let yesterday = post(1_796_040_000_000 - 24 * hour)
+  let lastYear = post(1_796_040_000_000 - 400 * 24 * hour)
+  #expect(title(today, nil) == "Today")
+  #expect(title(today, earlierToday) == nil)
+  #expect(title(today, yesterday) == "Today")
+  #expect(title(yesterday, lastYear) == "Sun, Nov 29")
+  #expect(title(lastYear, nil) == "Sun, Oct 26, 2025")
+}

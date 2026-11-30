@@ -43,7 +43,9 @@ import UserNotifications
       center.removeAllDeliveredNotifications()
     }
     let count = realtime?.notifications.badgeCount ?? 0
-    NSApp.dockTile.badgeLabel = count > 0 ? String(count) : nil
+    // Mattermost desktop style: a count for mentions and direct messages, a dot for other unread.
+    let unread = realtime?.notifications.hasUnread ?? false
+    NSApp.dockTile.badgeLabel = count > 0 ? String(count) : unread ? "•" : nil
   }
 
   func requestPermission() async {

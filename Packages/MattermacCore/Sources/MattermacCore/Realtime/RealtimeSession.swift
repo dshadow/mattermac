@@ -23,11 +23,19 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   public let synchronization = SynchronizationCoordinator()
   public let composition: MessageComposition
   public let thread: ThreadSession
+  /// Threads moved into their own windows, keyed by root post ID. Fed by the same events.
+  public private(set) var detachedThreads: [String: ThreadSession] = [:]
+  private var threadClient: MattermostAPIClient?
+  private var allThreads: [ThreadSession] { [thread] + detachedThreads.values }
   public let directMessages = DirectMessageSession()
+  public let channelMembers = ChannelMembersSession()
+  public let channelSettings = ChannelSettingsSession()
   public let messageEmoji = MessageEmojiStore()
   public let reactions = ReactionSession()
+  public let status = StatusSession()
   public let notifications = NotificationSession()
   public let search = MessageSearchSession()
+  public let pinned = PinnedMessagesSession()
   public private(set) var cacheMessage: String?
   public private(set) var connectionMessage: String?
   public let storage: AccountPersistence?
@@ -49,6 +57,10 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   public private(set) var historyMessage: String?
   public private(set) var authors: [String: MattermostUser] = [:]
   public private(set) var avatars: [String: Data] = [:]
+  /// Presence fetched with author profiles, for people outside direct conversations.
+  private var authorStatuses: [String: String] = [:]
+  /// Integration post icons keyed by their reference. Same-server, memory-only.
+  public private(set) var postIcons: [String: Data] = [:]
   public private(set) var teamIcons: [String: Data] = [:]
   private var teamIconRequests: Set<String> = []
   private var teamIconGeneration = UUID()
@@ -59,6 +71,15 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   private var authorRequests: Set<String> = []
   private var authorOrder: [String] = []
   private var avatarOrder: [String] = []
+  private let iconTransport: any HTTPTransport
+  /// User-approved external icon domains. Changing them retries icons that were refused.
+  public var trustedIconDomains: [String] = [] {
+    didSet { if trustedIconDomains != oldValue { unavailablePostIcons = [] } }
+  }
+  public var serverAddress: String? { credential?.serverAddress }
+  private var postIconOrder: [String] = []
+  private var postIconRequests: Set<String> = []
+  private var unavailablePostIcons: Set<String> = []
   private var authorQueue: [String] = []
   private var authorBatch: Task<Void, Never>?
   private var authorGeneration = UUID()
@@ -94,7 +115,8 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     sleep: @escaping @Sendable (TimeInterval) async throws -> Void = {
       try await Task.sleep(for: .seconds($0))
     },
-    random: @escaping @Sendable () -> Double = { Double.random(in: 0...1) }
+    random: @escaping @Sendable () -> Double = { Double.random(in: 0...1) },
+    iconTransport: any HTTPTransport = URLSessionHTTPTransport()
   ) {
     self.storage = storage
     composition = MessageComposition(storage: storage)
@@ -105,6 +127,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     self.makeClient = makeClient
     self.sleep = sleep
     self.random = random
+    self.iconTransport = iconTransport
   }
 
   public func start(
@@ -144,6 +167,22 @@ private enum MembershipInvalidation: Error { case refreshRequired }
           self.stop()
           callback?()
         })
+      status.start(
+        client: client, credential: credential,
+        expire: { [weak self] in
+          guard let self, self.credential == credential else { return }
+          let callback = self.unauthorized
+          self.stop()
+          callback?()
+        })
+      pinned.start(
+        client: client, credential: credential,
+        expire: { [weak self] in
+          guard let self, self.credential == credential else { return }
+          let callback = self.unauthorized
+          self.stop()
+          callback?()
+        })
       search.start(
         client: client, credential: credential,
         publish: { [weak self] channel in
@@ -177,6 +216,31 @@ private enum MembershipInvalidation: Error { case refreshRequired }
           self.stop()
           callback?()
         })
+      channelMembers.start(
+        client: client, credential: credential,
+        changed: { [weak self] _ in
+          guard let self, self.credential == credential else { return }
+          // Membership changes alter channel badges; reconcile them over REST.
+          self.scheduleNavigationRefresh(current: self.runID)
+        },
+        expire: { [weak self] in
+          guard let self else { return }
+          let callback = self.unauthorized
+          self.stop()
+          callback?()
+        })
+      channelSettings.start(
+        client: client, credential: credential,
+        publish: { [weak self] channel in
+          guard let self, self.credential == credential else { return }
+          await self.publishChannelUpdate(channel)
+        },
+        expire: { [weak self] in
+          guard let self else { return }
+          let callback = self.unauthorized
+          self.stop()
+          callback?()
+        })
       composition.start(
         client: client, credential: credential,
         publish: { [weak self] post, deleted in
@@ -191,36 +255,75 @@ private enum MembershipInvalidation: Error { case refreshRequired }
           self.stop()
           callback?()
         })
-      thread.start(
-        client: client, credential: credential,
-        publish: { [weak self] post, deleted in
-          guard let self, self.credential == credential else {
-            throw AuthenticationError.staleSession
-          }
-          try await self.acceptComposition(post, deleted: deleted, credential: credential)
-        },
-        expire: { [weak self] in
-          guard let self else { return }
-          let callback = self.unauthorized
-          self.stop()
-          callback?()
-        },
-        invalidate: { [weak self] in
-          self?.historyPermissionDenied = true
-          self?.socket?.cancel()
-        })
+      threadClient = client
+      startThread(thread, client: client, credential: credential)
     }
     restart(reason: "start")
   }
 
+  /// Moves the side-panel thread into its own session for a separate window.
+  /// Returns the root post ID that identifies the window, or nil when nothing can move.
+  public func detachThread() async -> String? {
+    guard let rootID = thread.rootID, let root = thread.root else { return nil }
+    if detachedThreads[rootID] == nil {
+      // Persist the panel draft so the window composer restores it.
+      guard await thread.composition.flushDraft() else { return nil }
+      guard thread.rootID == rootID, let client = threadClient, let credential else { return nil }
+      let session = ThreadSession(storage: storage)
+      startThread(session, client: client, credential: credential)
+      session.open(root)
+      detachedThreads[rootID] = session
+    }
+    thread.close()
+    return rootID
+  }
+
+  public func closeDetachedThread(_ rootID: String) async {
+    guard let session = detachedThreads[rootID] else { return }
+    _ = await session.composition.flushDraft()
+    guard detachedThreads[rootID] === session else { return }
+    detachedThreads[rootID] = nil
+    session.stop()
+  }
+
+  private func startThread(
+    _ session: ThreadSession, client: MattermostAPIClient, credential: SessionCredential
+  ) {
+    session.start(
+      client: client, credential: credential,
+      publish: { [weak self] post, deleted in
+        guard let self, self.credential == credential else {
+          throw AuthenticationError.staleSession
+        }
+        try await self.acceptComposition(post, deleted: deleted, credential: credential)
+      },
+      expire: { [weak self] in
+        guard let self else { return }
+        let callback = self.unauthorized
+        self.stop()
+        callback?()
+      },
+      invalidate: { [weak self] in
+        self?.historyPermissionDenied = true
+        self?.socket?.cancel()
+      })
+  }
+
   public func stop() {
     search.stop()
+    pinned.stop()
     notifications.stop()
     reactions.stop()
+    status.stop()
     messageEmoji.stop()
     directMessages.stop()
+    channelMembers.stop()
+    channelSettings.stop()
     composition.stop()
     thread.stop()
+    for session in detachedThreads.values { session.stop() }
+    detachedThreads = [:]
+    threadClient = nil
     cancelRun()
     credential = nil
     unauthorized = nil
@@ -254,6 +357,87 @@ private enum MembershipInvalidation: Error { case refreshRequired }
 
   public func retry() { restart(reason: "retry") }
 
+  /// Deletes cached messages and attachments, then resynchronizes from the server.
+  /// Drafts and pending messages live in a separate store and are kept.
+  public func clearCache() async throws {
+    guard let storage else { return }
+    // Fence and cancel in-flight work so nothing writes into the store being replaced.
+    cancelRun()
+    do {
+      try await storage.rebuildCache()
+    } catch {
+      restart(reason: "clear-cache-failed")
+      throw error
+    }
+    resetAuthors()
+    // Equal-revision posts in memory would otherwise win over the fresh server copies.
+    synchronization.resetWindow()
+    restart(reason: "clear-cache")
+    for session in allThreads { session.refresh() }
+  }
+
+  /// Replace a server-confirmed channel in place. Membership-derived fields such as message
+  /// counts are not part of a channel patch response, so keep the local values for those.
+  private func publishChannelUpdate(_ channel: MattermostChannel) async {
+    guard let index = synchronization.channels.firstIndex(where: { $0.id == channel.id }) else {
+      return
+    }
+    let current = runID
+    var updated = channel
+    let previous = synchronization.channels[index]
+    updated.totalMsgCount = channel.totalMsgCount ?? previous.totalMsgCount
+    updated.lastPostAt = channel.lastPostAt ?? previous.lastPostAt
+    var channels = synchronization.channels
+    channels[index] = updated
+    synchronization.setChannels(channels)
+    do {
+      try await storage?.cache?.replaceChannels(synchronization.channels)
+    } catch {
+      guard isCurrent(current) else { return }
+      cacheMessage = "Could not update local cache. Reconnecting will retry."
+    }
+  }
+
+  /// Publish the new mute state only after the server accepts it, then reconcile unread badges.
+  public func setChannelMuted(_ muted: Bool, channelID id: String) async {
+    guard state == .connected, !pendingChannelActions.contains(id), let credential,
+      synchronization.channels.contains(where: { $0.id == id })
+    else { return }
+    let current = runID
+    pendingChannelActions.insert(id)
+    channelActionMessage = nil
+    defer {
+      if self.credential == credential { pendingChannelActions.remove(id) }
+    }
+    do {
+      let server = try MattermostServer(
+        credential.serverAddress, allowInsecureLocalhost: allowInsecureLocalhost)
+      try await makeClient(server).setChannelMuted(
+        muted, channelID: id, userID: credential.userID, token: credential.token)
+      guard isCurrent(current) else { return }
+      var badge =
+        navigation.badges[id] ?? NavigationBadge(unread: false, mentions: 0)
+      badge.muted = muted
+      navigation.badges[id] = badge
+      notifications.invalidateSettings()
+      scheduleNavigationRefresh(current: current)
+    } catch {
+      guard isCurrent(current) else { return }
+      if error as? APIError == .unauthorized {
+        let callback = unauthorized
+        stop()
+        callback?()
+      } else {
+        channelActionMessage =
+          error as? APIError == .forbidden
+          ? "Your server does not permit this action."
+          : muted
+            ? "Could not mute this channel. Try again."
+            : "Could not unmute this channel. Try again."
+      }
+    }
+  }
+
   /// Publish removal only after the server accepts it; failures leave the row available to retry.
   public func dismissChannel(_ id: String) async {
     guard state == .connected, !pendingChannelActions.contains(id), let credential,
@@ -279,7 +463,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       guard isCurrent(current) else { return }
       let remaining = synchronization.channels.filter { $0.id != id }
       synchronization.setChannels(remaining)
-      if thread.channelID == id { thread.close() }
+      for session in allThreads where session.channelID == id { session.close() }
       if search.contextChannelID == id { search.closeContext() }
       navigationWorker?.cancel()
       navigationWorker = nil
@@ -473,6 +657,72 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     }
   }
 
+  /// Whether an integration icon reference can load from this server. Other origins never load.
+  public func canLoadPostIcon(_ reference: String) -> Bool {
+    serverIconPath(reference) != nil || trustedIconURL(reference) != nil
+  }
+
+  private func serverIconPath(_ reference: String) -> [String]? {
+    guard let credential,
+      let server = try? MattermostServer(
+        credential.serverAddress, allowInsecureLocalhost: allowInsecureLocalhost)
+    else { return nil }
+    return server.apiPath(for: reference)
+  }
+
+  private func trustedIconURL(_ reference: String) -> URL? {
+    guard !trustedIconDomains.isEmpty,
+      !reference.unicodeScalars.contains(where: { $0.value < 33 }),
+      let url = URL(string: reference),
+      TrustedIconDomains.matches(url, domains: trustedIconDomains)
+    else { return nil }
+    return url
+  }
+
+  /// Called by visible rows only. Failures are remembered for the session to avoid retry storms.
+  public func loadPostIcon(_ reference: String) async {
+    let current = runID
+    let generation = authorGeneration
+    guard postIcons[reference] == nil, !postIconRequests.contains(reference),
+      !unavailablePostIcons.contains(reference), let credential, isCurrent(current),
+      canLoadPostIcon(reference)
+    else { return }
+    postIconRequests.insert(reference)
+    defer { if generation == authorGeneration { postIconRequests.remove(reference) } }
+    do {
+      let data: Data
+      if serverIconPath(reference) != nil {
+        let server = try MattermostServer(
+          credential.serverAddress, allowInsecureLocalhost: allowInsecureLocalhost)
+        data = try await makeClient(server).postIcon(
+          reference: reference, token: credential.token)
+      } else if let url = trustedIconURL(reference) {
+        // Another host: never send the session token.
+        data = try await TrustedIconDomains.fetch(url, transport: iconTransport)
+      } else {
+        return
+      }
+      guard isCurrent(current), generation == authorGeneration else { return }
+      if postIcons[reference] == nil, postIcons.count >= 100, !postIconOrder.isEmpty {
+        postIcons[postIconOrder.removeFirst()] = nil
+      }
+      postIconOrder.append(reference)
+      postIcons[reference] = data
+    } catch {
+      guard isCurrent(current), generation == authorGeneration,
+        !(error is CancellationError)
+      else { return }
+      if error as? APIError == .unauthorized {
+        let callback = unauthorized
+        stop()
+        callback?()
+        return
+      }
+      if unavailablePostIcons.count >= 200 { unavailablePostIcons.removeAll() }
+      unavailablePostIcons.insert(reference)
+    }
+  }
+
   private func startAuthorBatch(current: UUID, generation: UUID) -> Task<Void, Never> {
     let task = Task { [weak self] () -> Void in
       guard let self else { return }
@@ -512,6 +762,11 @@ private enum MembershipInvalidation: Error { case refreshRequired }
           users.map(\.id), client: client, token: credential.token)
         guard isCurrent(current), generation == authorGeneration else { return }
         for (id, data) in loaded where authors[id] != nil { storeAvatar(id, data) }
+        let presence = try await fetchAuthorStatuses(
+          users.map(\.id), client: client, token: credential.token)
+        guard isCurrent(current), generation == authorGeneration else { return }
+        if authorStatuses.count + presence.count > 2_000 { authorStatuses = [:] }
+        for status in presence { authorStatuses[status.userID] = status.status }
       }
     } catch {
       guard isCurrent(current), generation == authorGeneration else { return }
@@ -541,6 +796,29 @@ private enum MembershipInvalidation: Error { case refreshRequired }
         try await sleep(max(1, failure?.retryMinimum ?? 1) * Double(attempt))
       }
     }
+  }
+
+  /// Presence is optional: a forbidden or failing request leaves rows without a badge.
+  private func fetchAuthorStatuses(
+    _ ids: [String], client: MattermostAPIClient, token: SessionToken
+  ) async throws -> [UserPresence] {
+    guard !ids.isEmpty else { return [] }
+    do {
+      let requested = Set(ids)
+      return try await client.userStatuses(ids: ids, token: token)
+        .filter { requested.contains($0.userID) }
+    } catch {
+      if error as? APIError == .unauthorized { throw error }
+      return []
+    }
+  }
+
+  /// Latest known presence: live socket changes first, then navigation and author snapshots.
+  /// Nil while disconnected, when the value could be stale.
+  public func presence(for userID: String) -> String? {
+    guard state == .connected, !userID.isEmpty else { return nil }
+    return synchronization.statuses[userID] ?? navigation.statuses[userID]
+      ?? authorStatuses[userID]
   }
 
   private func fetchAvatars(
@@ -583,8 +861,11 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   }
 
   private func storeAvatar(_ id: String, _ data: Data) {
-    if avatars[id] == nil, avatars.count >= Self.avatarCapacity, !avatarOrder.isEmpty {
-      avatars[avatarOrder.removeFirst()] = nil
+    // The signed-in user's picture stays visible in the sidebar, so it is never evicted.
+    if avatars[id] == nil, avatars.count >= Self.avatarCapacity,
+      let index = avatarOrder.firstIndex(where: { $0 != credential?.userID })
+    {
+      avatars[avatarOrder.remove(at: index)] = nil
     }
     avatarOrder.removeAll { $0 == id }
     avatarOrder.append(id)
@@ -599,6 +880,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     }
     authors[id] = nil
     avatars[id] = nil
+    authorStatuses[id] = nil
     authorOrder.removeAll { $0 == id }
     avatarOrder.removeAll { $0 == id }
   }
@@ -611,8 +893,13 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     authorRequests = []
     authors = [:]
     avatars = [:]
+    authorStatuses = [:]
     authorOrder = []
     avatarOrder = []
+    postIcons = [:]
+    postIconOrder = []
+    postIconRequests = []
+    unavailablePostIcons = []
   }
 
   public func suspend() {
@@ -662,7 +949,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     search.closeContext()
     notifications.invalidateSettings()
     reactions.cancelPending()
-    thread.cancelLoad()
+    for session in allThreads { session.cancelLoad() }
     runID = UUID()
     acknowledgedRead = nil
     readStateMessage = nil
@@ -786,7 +1073,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
           uptime: Date().timeIntervalSince(connectedAt))
         reactions.cancelPending()
         search.closeContext()
-        thread.cancelLoad()
+        for session in allThreads { session.cancelLoad() }
         historyWorker?.cancel()
         historyWorker = nil
         historyTaskID = nil
@@ -811,7 +1098,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
           clearTeamIcons()
           synchronization.setChannels([])
           search.clearSearch()
-          thread.close()
+          for session in allThreads { session.close() }
           navigation = NavigationSnapshot()
           do { try await storage?.invalidatePermissions() } catch {
             cacheMessage = "Permission cleanup failed. Synchronization will retry."
@@ -938,7 +1225,13 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       {
         notifications.invalidateSettings()
       }
-      if event.event == "user_updated" { invalidateAuthor(event.data?.updatedUserID) }
+      if event.event == "user_updated" {
+        invalidateAuthor(event.data?.updatedUserID)
+        status.observeProfileChange(userID: event.data?.updatedUserID)
+      }
+      if event.event == "status_change" {
+        status.observe(userID: event.data?.userID, status: event.data?.status)
+      }
       try checkPermissions(event, userID: userID)
       guard try await persist(event, current: current) else { continue }
       guard isCurrent(current) else { return }
@@ -998,11 +1291,14 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     _ = try await importLatestPage(client: client, token: token, current: current)
     guard isCurrent(current) else { throw CancellationError() }
     state = .connected
+    status.refresh()
     connectionMessage = nil
-    if let channelID = thread.channelID, !channels.keys.contains(channelID) {
-      thread.close()
-    } else {
-      thread.refresh()
+    for session in allThreads {
+      if let channelID = session.channelID, !channels.keys.contains(channelID) {
+        session.close()
+      } else {
+        session.refresh()
+      }
     }
     if let channelID = search.contextChannelID, !channels.keys.contains(channelID) {
       search.closeContext()
@@ -1168,6 +1464,27 @@ private enum MembershipInvalidation: Error { case refreshRequired }
             }
             guard isCurrent(current) else { return }
           }
+          // Group titles name members by username. Profiles add display names when available.
+          let known = Set(snapshot.users.values.map { $0.username.lowercased() })
+          let usernames = Array(
+            Set(
+              joined.filter { $0.type == "G" }
+                .flatMap { $0.displayName.split(separator: ",") }
+                .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                .filter { !$0.isEmpty && !known.contains($0) })
+          ).sorted()
+          for offset in stride(from: 0, to: usernames.count, by: 200) {
+            let batch = Array(usernames[offset..<min(offset + 200, usernames.count)])
+            do {
+              for user in try await client.users(usernames: batch, token: credential.token)
+              where user.id != credential.userID {
+                snapshot.users[user.id] = user
+              }
+            } catch {
+              if error as? APIError == .unauthorized { throw error }
+            }
+            guard isCurrent(current) else { return }
+          }
           // Presence is optional; forbidden/unsupported presence must not hide conversations.
           let presenceIDs = ids + [credential.userID]
           for offset in stride(from: 0, to: presenceIDs.count, by: 200) {
@@ -1221,7 +1538,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     case "posted", "post_edited", "post_deleted":
       let post = try event.embedded(event.data?.post, as: MattermostPost.self)
       await composition.observe(post)
-      await thread.composition.observe(post)
+      for session in allThreads { await session.composition.observe(post) }
       guard isCurrent(current) else { throw CancellationError() }
       let deleted = event.event == "post_deleted" || post.deleteAt > 0
       try await cache?.importPosts(
@@ -1233,8 +1550,12 @@ private enum MembershipInvalidation: Error { case refreshRequired }
         guard isCurrent(current) else { throw CancellationError() }
         guard accepted == post else { return false }
       }
-      thread.observe(post, deleted: deleted, live: state == .connected && event.event == "posted")
+      for session in allThreads {
+        session.observe(
+          post, deleted: deleted, live: state == .connected && event.event == "posted")
+      }
       search.observe(post, deleted: deleted)
+      pinned.observe(post, deleted: deleted)
     case "reaction_added", "reaction_removed":
       let reaction = try event.embedded(event.data?.reaction, as: MattermostReaction.self)
       reactions.observe(reaction)
@@ -1245,7 +1566,9 @@ private enum MembershipInvalidation: Error { case refreshRequired }
           reaction, added: event.event == "reaction_added", channelID: channelID)
       }
       guard isCurrent(current) else { throw CancellationError() }
-      try thread.observeReaction(reaction, added: event.event == "reaction_added")
+      for session in allThreads {
+        try session.observeReaction(reaction, added: event.event == "reaction_added")
+      }
     default: break
     }
     return true
@@ -1260,8 +1583,9 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     guard self.credential == credential, current == runID else {
       throw AuthenticationError.staleSession
     }
-    thread.observe(post, deleted: deleted, live: false)
+    for session in allThreads { session.observe(post, deleted: deleted, live: false) }
     search.observe(post, deleted: deleted)
+    pinned.observe(post, deleted: deleted)
     let encoded = String(decoding: try JSONEncoder().encode(post), as: UTF8.self)
     let bytes = try JSONSerialization.data(withJSONObject: [
       "event": deleted ? "post_deleted" : "post_edited", "data": ["post": encoded],
@@ -1293,7 +1617,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       synchronization.setChannels([])
       search.clearSearch()
       search.closeContext()
-      thread.close()
+      for session in allThreads { session.close() }
       // Throw first to cancel and join concurrent REST work. Purge afterwards in the run loop,
       // preventing an in-flight membership response from repopulating revoked cache content.
       throw MembershipInvalidation.refreshRequired

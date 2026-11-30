@@ -123,3 +123,41 @@ import Testing
   #expect(unknown.count == 1)
   #expect(unknown.first?.style == .plain)
 }
+
+@Test func skinToneEmojiNamesResolveToModifiedGlyphs() {
+  #expect(MessageInline.glyph(named: "ok_hand_light_skin_tone") == "👌🏻")
+  #expect(MessageInline.glyph(named: "+1_medium_light_skin_tone") == "👍🏼")
+  #expect(MessageInline.glyph(named: "wave_dark_skin_tone") == "👋🏿")
+  #expect(MessageInline.glyph(named: "point_up_medium_skin_tone") == "☝🏽")
+  #expect(MessageInline.glyph(named: "rocket_light_skin_tone") == nil)
+  #expect(MessageInline.glyph(named: "unknown_light_skin_tone") == nil)
+  #expect(
+    String(MessageInline.parse("nice :ok_hand_medium_dark_skin_tone:").characters)
+      == "nice 👌🏾")
+}
+
+@Test func emojiCategoriesFollowMattermostOrderAndResolve() throws {
+  let categories = MessageInline.emojiCategories
+  try #require(categories.count == 9)
+  #expect(
+    categories.map(\.name) == [
+      "Smileys & Emotion", "People & Body", "Animals & Nature", "Food & Drink", "Activities",
+      "Travel & Places", "Objects", "Symbols", "Flags",
+    ])
+  let names = categories.flatMap(\.emoji)
+  #expect(names.count == Set(names).count)
+  #expect(names.count > 1800)
+  #expect(names.allSatisfy { MessageInline.emoji[$0] != nil })
+  #expect(categories.first?.emoji.first == "grinning")
+  #expect(categories[1].emoji.contains("+1"))
+}
+
+@Test func mattermostPrimaryEmojiNamesResolve() {
+  // Mattermost stores reactions under its own primary names, not gemoji's first alias.
+  #expect(MessageInline.glyph(named: "rolling_on_the_floor_laughing") == "🤣")
+  #expect(MessageInline.glyph(named: "rofl") == "🤣")
+  #expect(MessageInline.glyph(named: "thinking_face") == "🤔")
+  #expect(MessageInline.glyph(named: "hugging_face") == "🤗")
+  #expect(MessageInline.glyph(named: "umbrella") == "☂️")
+  #expect(MessageInline.glyph(named: "woman-running_light_skin_tone") == "🏃🏻‍♀️")
+}

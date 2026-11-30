@@ -15,14 +15,30 @@ struct MessageRowView: View {
   var attachments: AttachmentSession? = nil
   var replyCount = 0
   var openThread: (() -> Void)? = nil
+  /// Loaded integration icon for `post.overrideIconURL`; nil shows a neutral icon.
+  var postIcon: Data? = nil
+  var loadPostIcon: ((String) async -> Void)? = nil
+  /// The author's presence; shown on the avatar of real user posts only.
+  var presence: String? = nil
+  @State private var hovering = false
+
+  private var showsPresence: Bool {
+    !grouped && !post.isSystem && post.overrideIconURL == nil && post.overrideUsername == nil
+      && (author?.deleteAt ?? 0) == 0
+  }
 
   private var date: Date { Date(timeIntervalSince1970: Double(post.createAt) / 1_000) }
   private var name: String {
-    guard let author else { return "Unknown author" }
-    if (author.deleteAt ?? 0) > 0 { return "Deactivated user" }
-    let full = [author.firstName, author.lastName].compactMap { $0 }
-      .filter { !$0.isEmpty }.joined(separator: " ")
-    return full.isEmpty ? "@\(author.username)" : full
+    if let override = post.overrideUsername { return override }
+    return author?.displayName ?? "Unknown author"
+  }
+
+  /// The author's own custom status; integration identities never borrow it.
+  private var customStatus: CustomStatus? {
+    guard !post.isSystem, post.overrideUsername == nil, post.overrideIconURL == nil,
+      (author?.deleteAt ?? 0) == 0
+    else { return nil }
+    return author?.visibleCustomStatus().flatMap { $0.emoji.isEmpty ? nil : $0 }
   }
 
   var body: some View {
@@ -31,7 +47,15 @@ struct MessageRowView: View {
         if post.isSystem {
           Image(systemName: "info.circle").foregroundStyle(.secondary)
         } else if !grouped {
-          if let avatar, let image = thumbnail(avatar) {
+          if post.overrideIconURL != nil {
+            // Never fall back to the poster's own avatar for an integration-provided icon.
+            if let postIcon, let image = thumbnail(postIcon) {
+              Image(nsImage: image).resizable().scaledToFill()
+            } else {
+              Image(systemName: "app.connected.to.app.below.fill").resizable().scaledToFit()
+                .padding(4).foregroundStyle(.secondary)
+            }
+          } else if let avatar, let image = thumbnail(avatar) {
             Image(nsImage: image).resizable().scaledToFill()
           } else {
             Image(systemName: "person.crop.circle.fill").resizable()
@@ -42,6 +66,11 @@ struct MessageRowView: View {
         }
       }
       .frame(width: 32, height: 32).clipShape(RoundedRectangle(cornerRadius: 6))
+      .overlay(alignment: .bottomTrailing) {
+        if showsPresence, let presence {
+          PresenceDot(presence: presence, size: 10).offset(x: 3, y: 3)
+        }
+      }
       .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 4) {
         // Header Stack
@@ -49,6 +78,18 @@ struct MessageRowView: View {
           // User Name and Date Time Stack
           HStack(spacing: 8) {
             if !grouped { Text(post.isSystem ? "System" : name).fontWeight(.semibold) }
+            if !grouped, let customStatus {
+              ReactionEmojiView(name: customStatus.emoji, store: emoji, size: 14)
+                .help(customStatus.text.isEmpty ? customStatus.emoji : customStatus.text)
+            }
+            if !grouped, post.overrideUsername != nil || post.overrideIconURL != nil {
+              // Mark integration-supplied identities so they cannot pass as real users.
+              Text("BOT")
+                .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                .padding(.horizontal, 4).padding(.vertical, 1)
+                .background(.secondary.opacity(0.15), in: RoundedRectangle(cornerRadius: 3))
+                .help("Posted by an integration")
+            }
             Text(date, format: .dateTime.month(.abbreviated).day().hour().minute())
               .font(.caption).foregroundStyle(.secondary)
             if (post.editAt ?? 0) > 0 {
@@ -60,46 +101,72 @@ struct MessageRowView: View {
             "\(post.isSystem ? "System" : name), \(date.formatted()), \((post.editAt ?? 0) > 0 ? "edited" : "")"
           )
           Spacer()
-          if !post.isSystem, let openThread {
-            // Reply in thread button
-            Button {
-              openThread()
-            } label: {
-              HStack(spacing: 6) {
-                Image(systemName: "arrow.turn.up.left")
-                if replyCount > 0 {
-                  Text("\(replyCount)")
-                }
-              }
-              .font(.caption)
+          // Header actions sit close together; each keeps a small padded hit area.
+          HStack(spacing: 0) {
+            if !post.isSystem, let reactionSession {
+              AddReactionButton(
+                post: post, session: reactionSession, emoji: emoji, enabled: reactionsEnabled)
             }
-            .buttonStyle(.borderless)
-            .help("Reply in thread")
-            .accessibilityLabel("Reply in thread")
+            if !post.isSystem, let openThread {
+              // Reply in thread button
+              Button {
+                openThread()
+              } label: {
+                HStack(spacing: 5) {
+                  Image(systemName: "arrow.turn.up.left").imageScale(.large)
+                  if replyCount > 0 {
+                    Text("\(replyCount)").fontWeight(.medium).monospacedDigit()
+                  }
+                }
+                .font(.body)
+                .padding(.horizontal, 4).padding(.vertical, 3)
+                .contentShape(.rect)
+              }
+              .buttonStyle(.borderless)
+              .accessibilityValue(replyCount > 0 ? "\(replyCount) replies" : "")
+              .help("Reply in thread")
+              .accessibilityLabel("Reply in thread")
+            }
           }
+          // The buttons are taller than the name line. Let them overflow vertically, keeping
+          // their hit area, so the header stays one text line high: the name lines up with the
+          // avatar's top and sits right above the message body.
+          .padding(.vertical, -8)
         }
         // Message Stack
         HStack(alignment: .top, spacing: 10) {
           if !post.rootID.isEmpty {
             Rectangle().fill(.secondary.opacity(0.4)).frame(width: 3)
           }
-          MessageTextView(message: post.message, emoji: emoji)
-            .foregroundStyle(post.isSystem ? .secondary : .primary)
+          VStack(alignment: .leading, spacing: 6) {
+            if !post.message.isEmpty {
+              MessageTextView(message: post.message, emoji: emoji)
+                .foregroundStyle(post.isSystem ? .secondary : .primary)
+            }
+            let cards = post.messageAttachments
+            if !cards.isEmpty { PostAttachmentsView(attachments: cards, emoji: emoji) }
+          }
         }
         .fixedSize(horizontal: false, vertical: true)
         if let attachments, let ids = post.fileIDs, !ids.isEmpty {
           MessageAttachmentsView(ids: ids, session: attachments)
         }
-        if !post.isSystem, !reactions.isEmpty || reactionSession != nil {
+        if !post.isSystem,
+          !reactions.isEmpty || reactionSession?.notices[post.id] != nil
+        {
           MessageReactionsView(
             post: post, values: reactions, session: reactionSession, emoji: emoji,
-            enabled: reactionsEnabled)
+            enabled: reactionsEnabled, revealsAddButton: hovering)
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
     }
     .padding(.horizontal, 8).padding(.top, grouped ? 4 : 14).padding(.bottom, 4)
     .contentShape(Rectangle())
+    .onHover { hovering = $0 }
+    .task(id: post.overrideIconURL) {
+      if !grouped, let reference = post.overrideIconURL { await loadPostIcon?(reference) }
+    }
     .accessibilityElement(children: .contain)
   }
 

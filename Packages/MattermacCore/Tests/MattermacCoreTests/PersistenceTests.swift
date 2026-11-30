@@ -390,3 +390,44 @@ private func cacheAt(_ url: URL, version: Int = 2) async throws -> CacheReposito
   #expect(try await cache.persistence.usage().records >= 1)
   try await cache.persistence.close(removeFiles: true)
 }
+
+@Test func sameRevisionRefreshesStaleFieldsButNeverRegresses() async throws {
+  let cache = try await cacheAt(storageDirectory())
+  try await cache.replaceChannels([cachedChannel()])
+  // Simulates a post cached by an older app version that did not keep integration props.
+  try await cache.importPosts([cachedPost("hook", revision: 5)], channelID: "channel")
+  var enriched = cachedPost("hook", revision: 5)
+  enriched.props = PostCorrelation(clientID: nil, overrideUsername: "Deploy", fromWebhook: true)
+  try await cache.importPosts([enriched], channelID: "channel")
+  #expect(try await cache.post(id: "hook")?.overrideUsername == "Deploy")
+  // An older server revision still never replaces newer cached content.
+  try await cache.importPosts([cachedPost("hook", revision: 4)], channelID: "channel")
+  #expect(try await cache.post(id: "hook")?.overrideUsername == "Deploy")
+  try await cache.persistence.close(removeFiles: true)
+}
+
+@Test @MainActor func clearingCacheRemovesPostsAndAttachmentsButKeepsDraftsAndProtectedFiles()
+  async throws
+{
+  let root = storageDirectory()
+  let preferences = UserDefaults(suiteName: "PersistenceTests-\(UUID().uuidString)")!
+  let account = SessionAccount(serverAddress: "https://example.com", userID: "clear")
+  let storage = AccountPersistence(root: root, preferences: preferences)
+  try await storage.reconcile(for: account)
+  let draft = OutgoingMessage(channelID: "channel", message: "kept draft")
+  try await storage.saveOutgoing(draft)
+  let cache = try #require(storage.cache)
+  try await cache.replaceChannels([cachedChannel()])
+  try await cache.importPosts([cachedPost("stale")], channelID: "channel")
+  let files = try #require(storage.files)
+  try await files.put(Data("cached".utf8), id: "cached")
+  try await files.put(Data("upload".utf8), id: "upload")
+  try await files.protect("upload")
+  try await storage.rebuildCache()
+  let rebuilt = try #require(storage.cache)
+  #expect(try await rebuilt.post(id: "stale") == nil)
+  #expect(try await files.data(id: "cached") == nil)
+  #expect(try await files.data(id: "upload") == Data("upload".utf8))
+  #expect(try await storage.outgoingMessages().map(\.message) == ["kept draft"])
+  try await storage.clear(for: account)
+}

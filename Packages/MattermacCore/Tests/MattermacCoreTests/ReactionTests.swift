@@ -212,3 +212,42 @@ private actor ThreadReactionHTTP: HTTPTransport {
   for _ in 0..<1_000 where thread.isLoading { try await Task.sleep(for: .milliseconds(1)) }
   #expect(thread.reactions.isEmpty)
 }
+
+private actor EmojiListHTTP: HTTPTransport {
+  private(set) var requests: [URLRequest] = []
+
+  func send(_ request: URLRequest) async throws -> HTTPResponse {
+    requests.append(request)
+    let page =
+      URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
+      .queryItems?.first { $0.name == "page" }?.value.flatMap(Int.init) ?? 0
+    // Page 0 is full, page 1 is partial, so listing stops after two requests.
+    let count = page == 0 ? 200 : 3
+    let values = (0..<count).map {
+      ["id": String(repeating: "a", count: 26), "name": "custom_\(page)_\($0)"]
+    }
+    return HTTPResponse(
+      data: try JSONSerialization.data(withJSONObject: values),
+      response: HTTPURLResponse(
+        url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+  }
+}
+
+@Test @MainActor func customEmojiCatalogPagesOnceAndCachesUntilStop() async throws {
+  let http = EmojiListHTTP()
+  let session = ReactionSession()
+  let server = try MattermostServer("https://example.com/subpath")
+  session.start(
+    client: try MattermostAPIClient(server: server, transport: http, log: { _ in }),
+    credential: SessionCredential(server: server, userID: "me", token: try SessionToken("test")),
+    publish: { _, _, _ in }, expire: {})
+  #expect(try await session.allCustomEmoji().count == 203)
+  #expect(try await session.allCustomEmoji().count == 203)
+  let requests = await http.requests
+  #expect(requests.count == 2)
+  #expect(requests.allSatisfy { $0.httpMethod == "GET" && $0.url?.path == "/subpath/api/v4/emoji" })
+  #expect(requests.first?.url?.query?.contains("per_page=200") == true)
+  #expect(requests.first?.url?.query?.contains("sort=name") == true)
+  session.stop()
+  #expect(try await session.allCustomEmoji().isEmpty)
+}

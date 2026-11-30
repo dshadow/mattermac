@@ -209,6 +209,9 @@ import Observation
       throw AuthenticationError.staleSession
     }
     cache = CacheRepository(rebuilt)
+    // A far-future clock expires every attachment except protected uploads and live transfers.
+    try await files?.evict(retentionDays: 1, now: .distantFuture)
+    usage = try await rebuilt.usage()
     notice = "Local message cache was rebuilt. Drafts and pending messages were preserved."
   }
 

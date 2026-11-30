@@ -31,8 +31,8 @@ public enum ChannelGroup: String, CaseIterable, Sendable {
     if favoriteIDs.contains(channel.id) { return self == .favorites }
     return switch self {
     case .favorites: false
-    case .channels: channel.type != "D"
-    case .directMessages: channel.type == "D"
+    case .channels: channel.type != "D" && channel.type != "G"
+    case .directMessages: channel.type == "D" || channel.type == "G"
     }
   }
 }
@@ -45,14 +45,32 @@ public struct NavigationSnapshot: Sendable, Equatable {
 
   public init() {}
 
-  public func title(for channel: MattermostChannel, currentUserID: String) -> String {
+  public func title(
+    for channel: MattermostChannel, currentUserID: String, currentUsername: String = ""
+  ) -> String {
+    if channel.type == "G" {
+      // Group display names list every member username, including the current user.
+      let members = channel.displayName.split(separator: ",")
+        .map { $0.trimmingCharacters(in: .whitespaces) }
+        .filter { !$0.isEmpty }
+      let others =
+        currentUsername.isEmpty
+        ? members
+        : members.filter { $0.caseInsensitiveCompare(currentUsername) != .orderedSame }
+      if !others.isEmpty {
+        // Known profiles show their names; unknown members keep the server's username.
+        let byUsername = Dictionary(
+          users.values.map { ($0.username.lowercased(), $0) }, uniquingKeysWith: { a, _ in a })
+        return others.map { username in
+          byUsername[username.lowercased()].map(\.displayName) ?? username
+        }.joined(separator: ", ")
+      }
+    }
     if channel.type == "D" {
       let peer =
         channel.name.components(separatedBy: "__").first { $0 != currentUserID }
         ?? currentUserID
-      if let user = users[peer] {
-        return (user.deleteAt ?? 0) > 0 ? "Deactivated user" : "@" + user.username
-      }
+      if let user = users[peer] { return user.displayName }
       return channel.displayName.isEmpty ? "Direct message" : channel.displayName
     }
     return channel.displayName.isEmpty ? channel.name : channel.displayName

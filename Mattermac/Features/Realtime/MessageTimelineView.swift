@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MessageTimelineView: View {
   let realtime: RealtimeSession
+  @Environment(\.openWindow) private var openWindow
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.controlActiveState) private var controlActiveState
   @State private var anchor = ScrollPosition(idType: String.self)
@@ -15,6 +16,11 @@ struct MessageTimelineView: View {
   @State private var deleting: MattermostPost?
 
   private var posts: [MattermostPost] { realtime.synchronization.posts }
+
+  private var lastPostReactions: Set<MattermostReaction> {
+    guard let id = posts.last?.id else { return [] }
+    return realtime.synchronization.reactions.filter { $0.postID == id }
+  }
 
   private var visibleRead: ReadReceipt? {
     guard scenePhase == .active, controlActiveState == .key,
@@ -54,40 +60,51 @@ struct MessageTimelineView: View {
               .padding()
             }
             ForEach(Array(posts.enumerated()), id: \.element.id) { index, post in
-              MessageRowView(
-                post: post,
-                grouped: MessagePresentation.groups(
-                  post, after: index > 0 ? posts[index - 1] : nil),
-                author: realtime.authors[post.userID], avatar: realtime.avatars[post.userID],
-                reactions: realtime.synchronization.reactions.filter { $0.postID == post.id },
-                emoji: realtime.messageEmoji, reactionSession: realtime.reactions,
-                reactionsEnabled: realtime.state == .connected,
-                attachments: realtime.composition.attachments,
-                replyCount: replyCount(post),
-                openThread: { realtime.thread.open(post) }
-              )
+              // The separator shares the post's scroll identity so anchoring stays post-based.
+              VStack(spacing: 0) {
+                if let day = MessagePresentation.dayTitle(
+                  post, after: index > 0 ? posts[index - 1] : nil)
+                {
+                  DaySeparatorView(title: day)
+                }
+                MessageRowView(
+                  post: post,
+                  grouped: MessagePresentation.groups(
+                    post, after: index > 0 ? posts[index - 1] : nil),
+                  author: realtime.authors[post.userID], avatar: realtime.avatars[post.userID],
+                  reactions: realtime.synchronization.reactions.filter { $0.postID == post.id },
+                  emoji: realtime.messageEmoji, reactionSession: realtime.reactions,
+                  reactionsEnabled: realtime.state == .connected,
+                  attachments: realtime.composition.attachments,
+                  replyCount: replyCount(post),
+                  openThread: { openThread(post) },
+                  postIcon: post.overrideIconURL.flatMap { realtime.postIcons[$0] },
+                  loadPostIcon: realtime.loadPostIcon,
+                  presence: realtime.presence(for: post.userID)
+                )
+                .contextMenu {
+                  Button("Copy message") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(post.message, forType: .string)
+                  }
+                  if !post.isSystem {
+                    Button("Open thread") { openThread(post) }
+                  }
+                  if post.userID == realtime.composition.userID, !post.isSystem {
+                    Button("Edit message…") { realtime.composition.beginEditing(post) }
+                      .disabled(realtime.composition.isBusy)
+                    Button("Delete message…", role: .destructive) { deleting = post }
+                      .disabled(realtime.composition.isBusy)
+                  }
+                }
+                .task(
+                  id:
+                    "\(post.userID)-\(realtime.state == .connected)-\(realtime.authors[post.userID] == nil)"
+                ) {
+                  await realtime.loadAuthor(post.userID)
+                }
+              }
               .id(post.id)
-              .contextMenu {
-                Button("Copy message") {
-                  NSPasteboard.general.clearContents()
-                  NSPasteboard.general.setString(post.message, forType: .string)
-                }
-                if !post.isSystem {
-                  Button("Open thread") { realtime.thread.open(post) }
-                }
-                if post.userID == realtime.composition.userID, !post.isSystem {
-                  Button("Edit message…") { realtime.composition.beginEditing(post) }
-                    .disabled(realtime.composition.isBusy)
-                  Button("Delete message…", role: .destructive) { deleting = post }
-                    .disabled(realtime.composition.isBusy)
-                }
-              }
-              .task(
-                id:
-                  "\(post.userID)-\(realtime.state == .connected)-\(realtime.authors[post.userID] == nil)"
-              ) {
-                await realtime.loadAuthor(post.userID)
-              }
             }
             Color.clear.frame(height: 1).id("timeline-bottom")
           }
@@ -119,6 +136,12 @@ struct MessageTimelineView: View {
             // Keep the target pending until SwiftUI lays out asynchronously loaded posts.
             anchor.scrollTo(edge: .bottom)
           } else if nearBottom, !realtime.synchronization.isBrowsingHistory {
+            proxy.scrollTo("timeline-bottom", anchor: .bottom)
+          }
+        }
+        // A first reaction grows the last row without a new post; keep the bottom in view.
+        .onChange(of: lastPostReactions) { _, _ in
+          if initialized, nearBottom, !realtime.synchronization.isBrowsingHistory {
             proxy.scrollTo("timeline-bottom", anchor: .bottom)
           }
         }
@@ -222,4 +245,6 @@ struct MessageTimelineView: View {
     }
     return max(post.replyCount ?? 0, posts.filter { $0.rootID == post.id }.count)
   }
+
+  private func openThread(_ post: MattermostPost) { openWindow.thread(post, in: realtime) }
 }

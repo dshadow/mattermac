@@ -11,6 +11,9 @@ struct MessageReactionsView: View {
   let enabled: Bool
   /// Hover state from the message row; the add button stays visible while its picker is open.
   var revealsAddButton = true
+  /// Display name for a reacting user, or nil while the profile is not loaded.
+  var reactorName: (String) -> String? = { _ in nil }
+  var loadReactor: (@MainActor (String) async -> Void)? = nil
   @State private var picking = false
 
   var body: some View {
@@ -33,11 +36,16 @@ struct MessageReactionsView: View {
               }
               .buttonStyle(.plain)
               .disabled(!enabled || session == nil || session?.pending.contains(post.id) == true)
-              .help(
-                ":\(reaction.name): · \(reaction.count)\(reaction.isOwn ? " · You reacted" : "")"
-              )
+              .help(reaction.reactorsDescription(name: reactorName))
+              .task(id: reaction.userIDs) {
+                guard let loadReactor else { return }
+                // Concurrent requests coalesce into one users/ids batch.
+                for id in reaction.userIDs.prefix(ReactionSummary.namedReactorLimit) {
+                  Task { await loadReactor(id) }
+                }
+              }
               .accessibilityLabel("\(reaction.name), \(reaction.count) reactions")
-              .accessibilityValue(reaction.isOwn ? "You reacted" : "")
+              .accessibilityValue(reaction.reactorsDescription(name: reactorName))
               .accessibilityHint(reaction.isOwn ? "Remove your reaction" : "Add your reaction")
             }
             if session != nil {

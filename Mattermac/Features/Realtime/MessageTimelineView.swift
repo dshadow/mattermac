@@ -80,7 +80,9 @@ struct MessageTimelineView: View {
                   openThread: { openThread(post) },
                   postIcon: post.overrideIconURL.flatMap { realtime.postIcons[$0] },
                   loadPostIcon: realtime.loadPostIcon,
-                  presence: realtime.presence(for: post.userID)
+                  presence: realtime.presence(for: post.userID),
+                  reactorName: { realtime.authors[$0]?.displayName },
+                  loadReactor: realtime.loadAuthor
                 )
                 .contextMenu {
                   Button("Copy message") {

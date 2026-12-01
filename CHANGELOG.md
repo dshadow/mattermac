@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-01
+
+### Added
+
+- Slash commands: messages starting with `/` now run as Mattermost commands
+  instead of being posted. Start with `//` to post text that begins with a slash.
+  Commands are never retried automatically. Replies only you can see appear
+  above the composer, with an optional link you can open.
+- Slash command autocomplete from the server, including plugin command arguments.
+- `@` mention autocomplete anywhere in a message: channel members first, then
+  other team members, plus `@here`, `@channel` and `@all`.
+- Autocomplete keys: ↑/↓ to move, Tab or Return to accept, Esc to dismiss.
+- Reaction tooltips show who reacted, for example "You, Alice and 2 others
+  reacted with :+1:".
+
+### Changed
+
+- The composer's Attach files button is icon-only, with a tooltip.
+
+### Removed
+
+- Character counter under the composer, which flickered while typing. Messages
+  over the server limit still cannot be sent.
+
 ## [0.1.1] - 2026-12-01
 
 ### Fixed

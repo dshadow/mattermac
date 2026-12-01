@@ -11,9 +11,64 @@ struct MessageComposerView: View {
   @State private var retryID: UUID?
   @State private var choosingFiles = false
 
+  @State private var selectedSuggestion = 0
+  /// Caret for the next programmatic text change, such as an accepted mention.
+  @State private var pendingCaret: Int?
+
   private var available: Bool {
     composition.channelID == channelID && composition.rootID == rootID
       && !composition.isLoading && !composition.isBusy
+  }
+
+  /// Suggestions answering the current text only; stale lists never flash under new input.
+  /// Commands own the first line, so they win over mentions.
+  private var suggestions: [SuggestionItem] {
+    guard available else { return [] }
+    if composition.commands.input == composition.text, !composition.commands.suggestions.isEmpty {
+      return composition.commands.suggestions.map {
+        SuggestionItem(
+          id: "c:" + $0.id, title: $0.suggestion.isEmpty ? $0.complete : $0.suggestion,
+          hint: $0.hint, detail: $0.description)
+      }
+    }
+    guard composition.mentions.input == composition.text else { return [] }
+    return composition.mentions.suggestions.map {
+      SuggestionItem(id: "m:" + $0.id, title: "@" + $0.username, hint: $0.name, detail: $0.detail)
+    }
+  }
+
+  private var showsCommands: Bool {
+    composition.commands.input == composition.text && !composition.commands.suggestions.isEmpty
+  }
+
+  private var suggestionIndex: Int {
+    min(max(selectedSuggestion, 0), max(suggestions.count - 1, 0))
+  }
+
+  private func moveSuggestion(_ offset: Int) {
+    let count = suggestions.count
+    guard count > 0 else { return }
+    selectedSuggestion = (suggestionIndex + offset + count) % count
+  }
+
+  private func accept(_ index: Int) {
+    if showsCommands {
+      guard composition.commands.suggestions.indices.contains(index) else { return }
+      let suggestion = composition.commands.suggestions[index]
+      // Re-accepting a finished command closes the list so Return can run it.
+      if suggestion.insertion == composition.text {
+        composition.commands.dismiss()
+      } else {
+        composition.updateText(suggestion.insertion)
+      }
+    } else {
+      guard composition.mentions.suggestions.indices.contains(index) else { return }
+      pendingCaret = composition.acceptMention(composition.mentions.suggestions[index])
+    }
+  }
+
+  private func dismissSuggestions() {
+    if showsCommands { composition.commands.dismiss() } else { composition.mentions.dismiss() }
   }
 
   var body: some View {
@@ -74,18 +129,45 @@ struct MessageComposerView: View {
         Button("Check delivery") { Task { await composition.reconcile() } }
           .disabled(!available)
       }
+      if let response = composition.commandResponse {
+        CommandResponseBanner(response: response) { composition.dismissCommandResponse() }
+      }
       ComposerTextView(
         text: Binding(get: { composition.text }, set: { composition.updateText($0) }),
         sendWithEnter: sendWithEnter,
         submit: { Task { await composition.send() } }, pasteImage: { composition.pasteImage($0) },
         uploadFiles: { composition.upload($0) },
-        accessibilityName: rootID.isEmpty ? "Channel message text" : "Thread reply text"
+        accessibilityName: rootID.isEmpty ? "Channel message text" : "Thread reply text",
+        completion: suggestions.isEmpty
+          ? nil
+          : ComposerCompletion(
+            move: { moveSuggestion($0) }, accept: { accept(suggestionIndex) },
+            cancel: dismissSuggestions),
+        placeCaret: pendingCaret,
+        caretChanged: { text, caret in
+          pendingCaret = nil
+          composition.updateMentions(text, caret: caret)
+        }
       )
       .frame(height: 80)
+      .overlay(alignment: .topLeading) {
+        if !suggestions.isEmpty {
+          SuggestionList(
+            items: suggestions, selection: suggestionIndex,
+            label: showsCommands ? "Slash command suggestions" : "Mention suggestions",
+            choose: { selectedSuggestion = $0 },
+            accept: { accept($0) }
+          )
+          .alignmentGuide(.top) { $0[.bottom] + 4 }
+        }
+      }
+      .zIndex(1)
+      .onChange(of: suggestions) { selectedSuggestion = 0 }
       .disabled(!available)
       .accessibilityLabel(rootID.isEmpty ? "Channel message text" : "Thread reply text")
       HStack {
         Button("Attach files…", systemImage: "paperclip") { choosingFiles = true }
+          .labelStyle(.iconOnly).help("Attach files")
           .disabled(!available || composition.isUploading)
         Text(
           composition.isSaving
@@ -93,11 +175,6 @@ struct MessageComposerView: View {
             : (sendWithEnter ? "Return sends messages" : "Command+Return sends messages")
         )
         .font(.caption).foregroundStyle(.secondary)
-        if let limit = composition.maximumLength {
-          Text("\(composition.text.unicodeScalars.count)/\(limit)")
-            .font(.caption).foregroundStyle(
-              composition.text.unicodeScalars.count > limit ? Color.red : Color.secondary)
-        }
         Spacer()
         Button("Send") { Task { await composition.send() } }
           .help("Send message (Command+Return while editing)")
@@ -152,6 +229,11 @@ struct ComposerTextView: NSViewRepresentable {
   var pasteImage: (Data) -> Void = { _ in }
   var uploadFiles: ([URL]) -> Void = { _ in }
   var accessibilityName = "Message text"
+  var completion: ComposerCompletion? = nil
+  /// Caret applied when `text` is replaced from outside; nil puts it at the end.
+  var placeCaret: Int? = nil
+  /// Editor text and UTF-16 caret after every edit or selection change.
+  var caretChanged: (String, Int) -> Void = { _, _ in }
   @Environment(\.isEnabled) private var isEnabled
 
   func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -172,6 +254,7 @@ struct ComposerTextView: NSViewRepresentable {
     editor.textColor = .textColor
     editor.insertionPointColor = .textColor
     editor.submit = submit
+    editor.completion = completion
     editor.sendWithEnter = sendWithEnter
     editor.isContinuousSpellCheckingEnabled = true
     editor.isAutomaticQuoteSubstitutionEnabled = false
@@ -186,21 +269,42 @@ struct ComposerTextView: NSViewRepresentable {
   func updateNSView(_ scroll: NSScrollView, context: Context) {
     context.coordinator.parent = self
     guard let editor = scroll.documentView as? NSTextView else { return }
-    if editor.string != text { editor.string = text }
+    if editor.string != text {
+      editor.string = text
+      let length = (text as NSString).length
+      editor.setSelectedRange(NSRange(location: min(placeCaret ?? length, length), length: 0))
+    }
     editor.isEditable = isEnabled
     editor.setAccessibilityLabel(accessibilityName)
     (editor as? AttachmentTextView)?.pasteImage = pasteImage
     (editor as? AttachmentTextView)?.uploadFiles = uploadFiles
     (editor as? AttachmentTextView)?.submit = submit
+    (editor as? AttachmentTextView)?.completion = completion
     (editor as? AttachmentTextView)?.sendWithEnter = sendWithEnter
   }
 
-  final class Coordinator: NSObject, NSTextViewDelegate {
+  @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
     var parent: ComposerTextView
     init(_ parent: ComposerTextView) { self.parent = parent }
     func textDidChange(_ notification: Notification) {
       guard let editor = notification.object as? NSTextView else { return }
       parent.text = editor.string
+      reportCaret(editor)
+    }
+
+    func textViewDidChangeSelection(_ notification: Notification) {
+      guard let editor = notification.object as? NSTextView else { return }
+      reportCaret(editor)
+    }
+
+    /// Deferred: selection also changes while SwiftUI updates the view, where state is read-only.
+    private func reportCaret(_ editor: NSTextView) {
+      guard !editor.hasMarkedText() else { return }
+      let range = editor.selectedRange()
+      let text = editor.string
+      let caret = range.length == 0 ? range.location : -1
+      let report = parent.caretChanged
+      Task { report(text, caret) }
     }
   }
 }
@@ -208,6 +312,7 @@ struct ComposerTextView: NSViewRepresentable {
 /// Keep ordinary text paste/IME behavior; intercept only native image representations.
 final class AttachmentTextView: NSTextView {
   var submit: () -> Void = {}
+  var completion: ComposerCompletion?
   var sendWithEnter = false
   var pasteImage: (Data) -> Void = { _ in }
   var uploadFiles: ([URL]) -> Void = { _ in }
@@ -217,6 +322,11 @@ final class AttachmentTextView: NSTextView {
   override func keyDown(with event: NSEvent) {
     let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
       .subtracting([.capsLock, .numericPad, .function])
+    if let completion, isEditable, !hasMarkedText(), modifiers.isEmpty,
+      completion.handle(keyCode: event.keyCode)
+    {
+      return
+    }
     if event.charactersIgnoringModifiers == "\r",
       modifiers == .command || (sendWithEnter && modifiers.isEmpty && !hasMarkedText())
     {
@@ -263,5 +373,23 @@ final class AttachmentTextView: NSTextView {
       return true
     }
     return super.performDragOperation(sender)
+  }
+}
+
+/// Keyboard routing for a visible suggestion list. Only plain keys are taken; shortcuts still send.
+struct ComposerCompletion {
+  let move: (Int) -> Void
+  let accept: () -> Void
+  let cancel: () -> Void
+
+  func handle(keyCode: UInt16) -> Bool {
+    switch keyCode {
+    case 125: move(1)  // Down arrow
+    case 126: move(-1)  // Up arrow
+    case 36, 48, 76: accept()  // Return, Tab, keypad Enter
+    case 53: cancel()  // Escape
+    default: return false
+    }
+    return true
   }
 }

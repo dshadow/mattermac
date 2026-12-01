@@ -77,6 +77,28 @@ private func reactionPost(_ id: String = "post", rootID: String = "") -> Matterm
   #expect(summary.map(\.name) == ["+1", "heart"])
   #expect(summary.map(\.count) == [2, 1])
   #expect(summary.map(\.isOwn) == [true, false])
+  #expect(summary.map(\.userIDs) == [["peer"], ["peer"]])
+}
+
+@Test func reactorsDescriptionNamesUsersAndCountsUnloadedOnes() {
+  let reactions = Set(
+    ["me", "a", "b", "c"].map { MattermostReaction(userID: $0, postID: "post", emojiName: "+1") })
+  let summary = ReactionSummary.group(reactions, userID: "me")[0]
+  let names = ["a": "Alice", "b": "Bob"]
+  #expect(
+    summary.reactorsDescription { names[$0] } == "You, Alice, Bob and 1 other reacted with :+1:")
+  let single = ReactionSummary.group(
+    [MattermostReaction(userID: "a", postID: "post", emojiName: "heart")], userID: "me")[0]
+  #expect(single.reactorsDescription { names[$0] } == "Alice reacted with :heart:")
+  #expect(single.reactorsDescription { _ in nil } == "1 other reacted with :heart:")
+}
+
+@Test func reactorsDescriptionCollapsesBeyondNamedLimit() {
+  let ids = (0..<15).map { "u\($0)" }
+  let reactions = Set(ids.map { MattermostReaction(userID: $0, postID: "post", emojiName: "tada") })
+  let summary = ReactionSummary.group(reactions, userID: nil)[0]
+  let text = summary.reactorsDescription { "N\($0)" }
+  #expect(text.hasSuffix(" and 5 others reacted with :tada:"))
 }
 
 @Test @MainActor func reactionWritesUseOwnUserAndCorrectMethodsWithoutReplay() async throws {

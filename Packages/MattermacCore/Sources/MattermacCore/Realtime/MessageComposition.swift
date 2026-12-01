@@ -20,6 +20,12 @@ import Observation
   public private(set) var fileIDs: [String] = []
   public private(set) var uploadProgress: Double?
   public private(set) var uploadNotice: String?
+  /// Result of the last slash command; channel posts it creates arrive over the socket.
+  public private(set) var commandResponse: CommandResponse?
+  public let commands = CommandSuggestionSession()
+  public let mentions = MentionSuggestionSession()
+  /// Resolves the team that runs commands for a channel; set by the owning realtime session.
+  var commandTeam: (@MainActor (String) -> String?)?
   private var uploadTask: Task<Void, Never>?
   private var uploadTicket = UUID()
   private var clipboardTask: Task<Void, Never>?
@@ -55,7 +61,18 @@ import Observation
     userID = credential.userID
     self.publish = publish
     self.expire = expire
-    if let token { attachments.start(client: client, token: token, expire: expire) }
+    if let token {
+      attachments.start(client: client, token: token, expire: expire)
+      commands.start { context, input in
+        try await client.commandSuggestions(
+          teamID: context.teamID, channelID: context.channelID, rootID: context.rootID,
+          input: input, token: token)
+      }
+      mentions.start { [weak self] term, channelID in
+        try await client.mentionSuggestions(
+          term: term, teamID: self?.commandTeam?(channelID), channelID: channelID, token: token)
+      }
+    }
   }
 
   func stop() {
@@ -63,6 +80,9 @@ import Observation
     submission = nil
     cancelUpload()
     attachments.stop()
+    commands.stop()
+    mentions.stop()
+    commandResponse = nil
     fileIDs = []
     generation = UUID()
     selection = UUID()
@@ -138,6 +158,9 @@ import Observation
       text = draft.message
       fileIDs = draft.fileIDs ?? []
       editing = nil
+      commandResponse = nil
+      commands.update("", context: nil)
+      mentions.update("", caret: 0, channelID: nil)
       pending = records.filter { $0.state != .draft && $0.state != .sent }
       notice = nil
       isLoading = false
@@ -166,6 +189,7 @@ import Observation
   public func updateText(_ value: String) {
     guard !isLoading, !isBusy, let channelID else { return }
     text = value
+    commands.update(value, context: commandContext(channelID))
     var record = OutgoingMessage(
       id: draft.id, channelID: channelID, rootID: draft.rootID,
       message: value, createdAt: draft.createdAt)
@@ -306,6 +330,10 @@ import Observation
   }
 
   public func send() async {
+    if SlashCommand.isCommand(text) {
+      await runCommand()
+      return
+    }
     if pending.count >= 190 {
       notice = "Resolve pending messages in this conversation before sending more."
       return
@@ -331,6 +359,75 @@ import Observation
       await transmit(record, client: client, token: token, current: current)
     } catch {
       if current == generation { notice = "Could not save message. Nothing was submitted." }
+    }
+  }
+
+  public func dismissCommandResponse() { commandResponse = nil }
+
+  /// Follows the editor caret; `text` is the editor's own string, which can lead `self.text`.
+  public func updateMentions(_ text: String, caret: Int) {
+    mentions.update(
+      text, caret: caret, channelID: isLoading || isBusy || editing != nil ? nil : channelID)
+  }
+
+  /// Replaces the typed `@term` and returns the caret after the mention, or nil when stale.
+  @discardableResult
+  public func acceptMention(_ suggestion: MentionSuggestion) -> Int? {
+    guard mentions.input == text, let query = mentions.query,
+      let result = query.replacing(in: text, with: suggestion.username)
+    else { return nil }
+    mentions.dismiss()
+    updateText(result.text)
+    return result.caret
+  }
+
+  private func commandContext(_ channelID: String) -> CommandSuggestionSession.Context? {
+    guard let teamID = commandTeam?(channelID), !teamID.isEmpty else { return nil }
+    return CommandSuggestionSession.Context(teamID: teamID, channelID: channelID, rootID: rootID)
+  }
+
+  /// Commands bypass the outgoing queue and are never retried: running twice can repeat effects.
+  private func runCommand() async {
+    guard !isBusy, !isLoading, !isUploading, editing == nil,
+      Self.validation(text, maximum: maximumLength) == nil,
+      let client, let token, let channelID
+    else { return }
+    guard fileIDs.isEmpty else {
+      notice = "Remove attachments to run a slash command."
+      return
+    }
+    let teamID = commandTeam?(channelID) ?? ""
+    guard !teamID.isEmpty else {
+      notice = "Slash commands need a team. Join a team to run them."
+      return
+    }
+    let command = ExecuteCommand(
+      command: text.trimmingCharacters(in: .whitespacesAndNewlines), channelID: channelID,
+      teamID: teamID, rootID: rootID)
+    isBusy = true
+    commands.dismiss()
+    commandResponse = nil
+    let current = generation
+    let selected = selection
+    defer { if current == generation { isBusy = false } }
+    guard await write?.value ?? true, current == generation else { return }
+    do {
+      let response = try await client.executeCommand(command, token: token)
+      guard current == generation else { return }
+      notice = nil
+      commandResponse = response
+      guard selected == selection else { return }
+      isBusy = false
+      updateText("")
+    } catch {
+      guard current == generation, !(error is CancellationError) else { return }
+      switch error as? APIError {
+      case .unauthorized?: expire?()
+      case .http?, .forbidden?, .rateLimited?, .invalidConfiguration?:
+        notice = "The server rejected the command. Check its name and arguments."
+      default:
+        notice = "No response from the server. The command may have run; check before retrying."
+      }
     }
   }
 

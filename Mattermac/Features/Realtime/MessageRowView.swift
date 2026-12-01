@@ -20,6 +20,8 @@ struct MessageRowView: View {
   var loadPostIcon: ((String) async -> Void)? = nil
   /// The author's presence; shown on the avatar of real user posts only.
   var presence: String? = nil
+  var reactorName: (String) -> String? = { _ in nil }
+  var loadReactor: (@MainActor (String) async -> Void)? = nil
   @State private var hovering = false
 
   private var showsPresence: Bool {
@@ -156,7 +158,8 @@ struct MessageRowView: View {
         {
           MessageReactionsView(
             post: post, values: reactions, session: reactionSession, emoji: emoji,
-            enabled: reactionsEnabled, revealsAddButton: hovering)
+            enabled: reactionsEnabled, revealsAddButton: hovering,
+            reactorName: reactorName, loadReactor: loadReactor)
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)

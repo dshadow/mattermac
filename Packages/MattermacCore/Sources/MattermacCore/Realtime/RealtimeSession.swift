@@ -40,6 +40,8 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   public private(set) var connectionMessage: String?
   public let storage: AccountPersistence?
   public private(set) var navigation = NavigationSnapshot()
+  /// Team chosen in the sidebar; runs slash commands from conversations outside any team.
+  public var preferredTeamID: String?
   public private(set) var navigationMessage: String?
   public private(set) var readStateMessage: String?
   public private(set) var channelActionMessage: String?
@@ -244,6 +246,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
           self.stop()
           callback?()
         })
+      composition.commandTeam = { [weak self] in self?.commandTeam(for: $0) }
       composition.start(
         client: client, credential: credential,
         publish: { [weak self] post, deleted in
@@ -289,9 +292,23 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     session.stop()
   }
 
+  /// Channel team first; direct and group messages use the selected or first team.
+  func commandTeam(for channelID: String) -> String? {
+    if let team = synchronization.channels.first(where: { $0.id == channelID })?.teamID,
+      !team.isEmpty
+    {
+      return team
+    }
+    if let preferredTeamID, navigation.teams.contains(where: { $0.id == preferredTeamID }) {
+      return preferredTeamID
+    }
+    return navigation.teams.first?.id
+  }
+
   private func startThread(
     _ session: ThreadSession, client: MattermostAPIClient, credential: SessionCredential
   ) {
+    session.composition.commandTeam = { [weak self] in self?.commandTeam(for: $0) }
     session.start(
       client: client, credential: credential,
       publish: { [weak self] post, deleted in

@@ -5,12 +5,33 @@ public struct ReactionSummary: Identifiable, Equatable, Sendable {
   public let name: String
   public let count: Int
   public let isOwn: Bool
+  /// Other reacting users, sorted for stable presentation; the own user is `isOwn`.
+  public let userIDs: [String]
   public var id: String { name }
+
+  /// Names listed in the tooltip before the rest collapse into "N others".
+  public static let namedReactorLimit = 10
 
   public static func group(_ reactions: Set<MattermostReaction>, userID: String?) -> [Self] {
     Dictionary(grouping: reactions, by: \.emojiName).map { name, values in
-      Self(name: name, count: values.count, isOwn: values.contains { $0.userID == userID })
+      let ids = Set(values.map(\.userID))
+      return Self(
+        name: name, count: ids.count, isOwn: userID.map(ids.contains) ?? false,
+        userIDs: ids.filter { $0 != userID }.sorted())
     }.sorted { $0.name < $1.name }
+  }
+
+  /// "You, Alice and 2 others reacted with :+1:". Unloaded users count among the others.
+  public func reactorsDescription(name: (String) -> String?) -> String {
+    let shown = userIDs.prefix(Self.namedReactorLimit)
+    var names = (isOwn ? ["You"] : []) + shown.compactMap(name)
+    let others = count - names.count
+    if others > 0 { names.append(others == 1 ? "1 other" : "\(others) others") }
+    let list =
+      names.count > 1
+      ? names.dropLast().joined(separator: ", ") + " and " + names[names.count - 1]
+      : names.first ?? ""
+    return "\(list) reacted with :\(self.name):"
   }
 }
 

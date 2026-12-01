@@ -16,7 +16,8 @@ Mattermac is an independent project, not affiliated with Mattermost, Inc.
 - **Messages:** Markdown, code highlighting, emoji (including custom server emoji),
   reactions, live edits and deletions, and infinite history scrolling.
 - **Composing:** multiline editor, drafts that survive restart, send recovery,
-  editing, deletion, and file attachments (drag, drop or paste).
+  editing, deletion, file attachments (drag, drop or paste), slash commands, and
+  autocomplete for commands and `@` mentions.
 - **Threads:** reply in a side pane with its own drafts and live updates.
 - **Direct messages:** find people and start direct or group conversations,
   with presence indicators.

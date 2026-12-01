@@ -357,6 +357,7 @@ struct WorkspaceView: View {
       isHeaderExpanded = false
     }
     .onChange(of: realtime.navigation.teams) { _, _ in alignTeam() }
+    .onChange(of: selectedTeamID, initial: true) { _, id in realtime.preferredTeamID = id }
     .onChange(of: trustedIconDomainsText, initial: true) { _, text in
       realtime.trustedIconDomains = TrustedIconDomains.parse(text)
     }

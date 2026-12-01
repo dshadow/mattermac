@@ -405,7 +405,7 @@ public struct MattermostAPIClient: Sendable {
       .viewChannel, .addReaction, .removeReaction,
       .leaveChannel, .savePreferences, .setStatus, .setCustomStatus, .clearCustomStatus,
       .updateChannelNotifyProps, .addChannelMember, .removeChannelMember,
-      .updateChannelMemberRoles, .patchChannel, .updateChannelPrivacy,
+      .updateChannelMemberRoles, .patchChannel, .updateChannelPrivacy, .executeCommand,
     ].contains(
       operation)
     var request = URLRequest(

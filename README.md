@@ -25,6 +25,7 @@ Mattermac is an independent project, not affiliated with Mattermost, Inc.
   plus a Dock badge. They respect server settings, muted channels and Focus.
 - **Offline-friendly:** recent messages are cached locally and the app recovers
   automatically after network drops or sleep.
+- **Pure native:** built only with Apple frameworks, with no third-party dependencies.
 
 ## Keyboard shortcuts
 
@@ -66,30 +67,27 @@ Project layout:
 - `Packages/MattermacCore/` — shared, UI-independent logic
 - `MattermacTests/` — app tests
 
-There are no third-party dependencies.
+Common tasks are in the `Makefile`. Run `make help` to list them all.
 
-```sh
-# Build
-xcodebuild -project Mattermac.xcodeproj -scheme Mattermac -destination 'platform=macOS,arch=arm64' -derivedDataPath tmp/DerivedData build
+| Command        | What it does                                              |
+| -------------- | --------------------------------------------------------- |
+| `make run`     | Build Debug and relaunch the app (quits a running copy)   |
+| `make build`   | Build Debug only                                          |
+| `make test`    | Run core package and app tests                            |
+| `make lint`    | Check formatting (`make format` fixes it)                 |
+| `make check`   | Full pre-PR gate: lint, tests, Release build, whitespace  |
+| `make release` | Build Release and verify signature, architecture, version |
 
-# App tests
-xcodebuild -project Mattermac.xcodeproj -scheme Mattermac -destination 'platform=macOS,arch=arm64' -derivedDataPath tmp/DerivedData test
-
-# Core package tests
-swift test --package-path Packages/MattermacCore --scratch-path tmp/PackageBuild -Xswiftc -warnings-as-errors
-
-# Check formatting (use `format --in-place` to fix)
-xcrun swift-format lint --strict --recursive Mattermac MattermacTests Packages/MattermacCore/Package.swift Packages/MattermacCore/Sources Packages/MattermacCore/Tests
-```
+Also available: `make logs`, `make telemetry`, `make debug` (lldb), `make verify`,
+`make local-test` (local Docker server), `make test-core`, `make test-app`, `make clean`.
 
 Code uses two-space indentation per `.swift-format`, and warnings fail the build.
-Before opening a pull request, run the tests and formatter, describe your changes,
+Before opening a pull request, run `make check`, describe your changes,
 and include screenshots for UI changes.
 
 ## Documentation
 
-- [Roadmap](TODO.md) · [Progress](PROGRESS.md) · [Changelog](CHANGELOG.md)
-- [Architecture decisions](DECISIONS.md)
+- [Changelog](CHANGELOG.md)
 - Guides: [signing](docs/signing.md), [distribution](docs/distribution.md),
   [security](docs/security.md)
 - Features: [authentication](docs/authentication.md), [navigation](docs/navigation.md),

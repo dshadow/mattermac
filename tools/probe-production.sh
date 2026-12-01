@@ -5,7 +5,7 @@ set -euo pipefail
 umask 077
 
 if [[ "${1:-}" == "--help" ]]; then
-    printf '%s\n' 'Usage: rtk proxy bash tools/probe-production.sh [--self-test]' \
+    printf '%s\n' 'Usage: bash tools/probe-production.sh [--self-test]' \
         'Required env (prompted if absent): MATTERMOST_PROD_URL, MATTERMOST_PROD_USERNAME (or EMAIL), MATTERMOST_PROD_PASSWORD' \
         'Optional: MATTERMOST_PROD_MFA_CODE (six digits) OR MATTERMOST_PROD_TOTP_SECRET (Base32)' \
         'Without either MFA variable, interactive runs prompt for code; leave blank for password-only.' \
@@ -21,11 +21,11 @@ if [[ ! -f tools/EnvironmentProbe.swift ]]; then
     exit 2
 fi
 
-rtk mkdir -p tmp/phase0
-rtk proxy swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete \
+mkdir -p tmp/phase0
+swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete \
     -warnings-as-errors -module-cache-path tmp/phase0/module-cache \
     tools/EnvironmentProbe.swift -o tmp/phase0/environment-probe
-rtk proxy tmp/phase0/environment-probe --self-test
+tmp/phase0/environment-probe --self-test
 if [[ "${1:-}" == "--self-test" ]]; then exit 0; fi
 
 trap 'unset MATTERMOST_PROD_PASSWORD MATTERMOST_PROD_MFA_CODE MATTERMOST_PROD_TOTP_SECRET' EXIT
@@ -50,4 +50,4 @@ fi
 export MATTERMOST_PROD_URL MATTERMOST_PROD_USERNAME MATTERMOST_PROD_PASSWORD
 # EMAIL, MFA_CODE and TOTP_SECRET supplied by callers must already be exported.
 # pipefail preserves probe failure, including failed logout, while keeping output.
-rtk proxy tmp/phase0/environment-probe --production | rtk proxy tee tmp/phase0/production-report.txt
+tmp/phase0/environment-probe --production | tee tmp/phase0/production-report.txt

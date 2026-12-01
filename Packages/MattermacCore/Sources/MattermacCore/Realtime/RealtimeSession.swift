@@ -92,6 +92,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   private let makeClient: @Sendable (MattermostServer) throws -> MattermostAPIClient
   private let sleep: @Sendable (TimeInterval) async throws -> Void
   private let random: @Sendable () -> Double
+  private let idleTime: @Sendable () -> TimeInterval?
   private var credential: SessionCredential?
   private var unauthorized: (@MainActor () -> Void)?
   private var worker: Task<Void, Never>?
@@ -116,7 +117,8 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       try await Task.sleep(for: .seconds($0))
     },
     random: @escaping @Sendable () -> Double = { Double.random(in: 0...1) },
-    iconTransport: any HTTPTransport = URLSessionHTTPTransport()
+    iconTransport: any HTTPTransport = URLSessionHTTPTransport(),
+    idleTime: @escaping @Sendable () -> TimeInterval? = { nil }
   ) {
     self.storage = storage
     composition = MessageComposition(storage: storage)
@@ -128,6 +130,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     self.sleep = sleep
     self.random = random
     self.iconTransport = iconTransport
+    self.idleTime = idleTime
   }
 
   public func start(
@@ -1254,11 +1257,16 @@ private enum MembershipInvalidation: Error { case refreshRequired }
 
   private func heartbeat(_ connection: any WebSocketConnection, current: UUID) async throws {
     var ticks = 0
+    // Per socket: a reconnect reports again on the first active tick.
+    var activity = ActivityReporter()
     while !Task.isCancelled {
       try await Task.sleep(for: .seconds(5))
       guard isCurrent(current) else { return }
       synchronization.expireTyping()
       ticks += 1
+      if let message = activity.message(idle: idleTime(), now: Date()) {
+        try await withSocketDeadline(connection, seconds: 10) { try await connection.send(message) }
+      }
       if ticks % 4 == 0 {
         try await withSocketDeadline(connection, seconds: 10) { try await connection.ping() }
       }

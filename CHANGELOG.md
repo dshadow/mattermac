@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-01
+
+### Fixed
+
+- Server no longer marks you Away while Mattermac runs in the background and you
+  are using your Mac. Mattermac reports activity to the server at most once a
+  minute, only while the Mac has had keyboard, mouse or trackpad input in the last
+  5 minutes, so you still go Away after leaving your Mac. Statuses you set
+  yourself are not changed.
+
 ## [0.1.0] - 2026-12-01
 
 First public source release. Early development build, not ready for daily use.

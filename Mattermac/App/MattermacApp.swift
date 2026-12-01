@@ -25,7 +25,9 @@ struct MattermacApp: App {
       initialValue: AuthenticationSession(
         store: KeychainSessionStore(localTesting: localTesting),
         accountData: persistence,
-        realtime: RealtimeSession(storage: persistence, allowInsecureLocalhost: localTesting),
+        realtime: RealtimeSession(
+          storage: persistence, allowInsecureLocalhost: localTesting,
+          idleTime: SystemIdleTime.seconds),
         allowInsecureLocalhost: localTesting))
     KeychainContinuityProbe.runIfRequested()
     SessionStoreContinuityProbe.runIfRequested()

@@ -29,6 +29,12 @@ is hidden while disconnected; unsupported/forbidden presence does not block the
 conversation list. Hover over the presence indicator or use VoiceOver to read its
 status. Presence is advisory: the server controls its availability and freshness.
 
+Your own presence stays Online while you use your Mac, even with Mattermac in the
+background. While the system idle time (any input, any app) is under 5 minutes,
+the live socket sends `user_update_active_status` (`manual: false`) at most once a
+minute and again after each reconnect. After 5 idle minutes it stops, so the
+server's away timeout applies. Manual statuses are left unchanged.
+
 ## Bounds and privacy
 
 - Directory search debounces 300 ms, caps input at 128 characters and requests at

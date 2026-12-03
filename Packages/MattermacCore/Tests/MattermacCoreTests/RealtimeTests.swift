@@ -967,6 +967,10 @@ private struct OfflineCacheHTTP: HTTPTransport {
   }
   #expect(session.synchronization.selectedChannelID == "channel1")
   #expect(session.synchronization.posts.map(\.id) == ["post1"])
+  // Let the delayed navigation load (which also verifies identity) finish first.
+  try await eventuallyAsync {
+    await http.identityRequests >= 2 && !session.isLoadingNavigation
+  }
   let identityBefore = await http.identityRequests
   session.selectChannel("channel2")
   try await eventually {
@@ -1515,6 +1519,35 @@ private actor DelayedIdentityHTTP: HTTPTransport {
   #expect(session.detachedThreads.count == 1)
   session.stop()
   #expect(session.detachedThreads.isEmpty)
+}
+
+@Test @MainActor func openingDetachedThreadSkipsSidePanel() async throws {
+  let socket = TestSocket()
+  socket.push(try eventBytes("hello"))
+  let session = realtime(sockets: TestSocketTransport([socket]), http: RealtimeHTTP())
+  defer { session.stop() }
+  let reply = MattermostPost(
+    id: "reply", userID: "user1", channelID: "channel1", rootID: "root", message: "Reply",
+    createAt: 2, updateAt: 2, deleteAt: 0, hasReactions: nil)
+  #expect(await session.openDetachedThread(reply) == nil)
+  session.start(credential: try realtimeCredential(), unauthorized: {})
+  try await eventually { session.state == .connected }
+  #expect(await session.openDetachedThread(reply) == "root")
+  #expect(session.thread.rootID == nil)
+  let detached = try #require(session.detachedThreads["root"])
+  #expect(detached.rootID == "root" && detached.channelID == "channel1")
+  // Opening again reuses the existing window session.
+  #expect(await session.openDetachedThread(reply) == "root")
+  #expect(session.detachedThreads["root"] === detached)
+  await session.closeDetachedThread("root")
+  // A thread already in the side panel moves out of it.
+  let root = MattermostPost(
+    id: "root", userID: "user1", channelID: "channel1", rootID: "", message: "Synthetic root",
+    createAt: 1, updateAt: 1, deleteAt: 0, hasReactions: nil)
+  session.thread.open(root)
+  #expect(await session.openDetachedThread(reply) == "root")
+  #expect(session.thread.rootID == nil)
+  #expect(session.detachedThreads.count == 1)
 }
 
 /// Default for tests: any external icon request is a failure the test did not expect.

@@ -6,6 +6,10 @@ struct WorkspaceView: View {
   let user: MattermostUser?
   let serverAddress: String
   @AppStorage("showTeamLabels") private var showTeamLabels = false
+  @AppStorage(AppStorageKey.showStatusBar) private var showStatusBar = false
+  @AppStorage(AppStorageKey.groupMessagesByThread) private var groupMessagesByThread = true
+  @AppStorage(AppStorageKey.sortChannelsByName) private var sortChannelsByName = true
+  @AppStorage(AppStorageKey.messageBubbles) private var messageBubbles = true
   @AppStorage("trustedIconDomains") private var trustedIconDomainsText = ""
   @AppStorage private var favoriteChannelIDsData: Data
   /// Last opened channel or conversation per team, scoped like favorites.
@@ -40,7 +44,8 @@ struct WorkspaceView: View {
     let visible = realtime.synchronization.channels.filter {
       $0.teamID == selectedTeamID || $0.type == "D" || $0.type == "G"
     }
-    return visible.filter { $0.type != "D" && $0.type != "G" }
+    let named = visible.filter { $0.type != "D" && $0.type != "G" }
+    return (sortChannelsByName ? NavigationSnapshot.sortedByTitle(named, title: title) : named)
       + NavigationSnapshot.recentConversations(visible.filter { $0.type == "D" || $0.type == "G" })
   }
 
@@ -72,68 +77,115 @@ struct WorkspaceView: View {
           .padding(8)
           .accessibilityLabel(message)
       }
-      Divider()
-      WorkspaceConnectionStatusView(realtime: realtime, serverAddress: serverAddress)
+      if showStatusBar {
+        Divider()
+        WorkspaceConnectionStatusView(realtime: realtime, serverAddress: serverAddress)
+      }
     }
+  }
+
+  /// Bubble mode rounds team icons to match bubbles and avatars.
+  private var teamIconRadius: CGFloat { messageBubbles ? 12 : 4 }
+
+  private func teamHasUnread(_ teamID: String) -> Bool {
+    realtime.synchronization.channels.contains {
+      $0.teamID == teamID && realtime.navigation.badges[$0.id]?.unread == true
+    }
+  }
+
+  /// Up and Down arrows move the team selection while the team column has focus.
+  private func moveTeamSelection(_ direction: MoveCommandDirection) {
+    let teams = realtime.navigation.teams
+    guard !teams.isEmpty else { return }
+    let current = teams.firstIndex { $0.id == selectedTeamID }
+    let next: Int
+    switch direction {
+    case .up: next = max((current ?? 0) - 1, 0)
+    case .down: next = min((current ?? -1) + 1, teams.count - 1)
+    default: return
+    }
+    selectTeam(teams[next].id)
   }
 
   private var workspace: some View {
     NavigationSplitView(columnVisibility: $columnVisibility) {
       VStack(spacing: 0) {
-        List(selection: Binding(get: { selectedTeamID }, set: selectTeam)) {
-          Section {
+        // A custom list: native selection draws a full-width box that does not fit 40 pt icons.
+        ScrollView {
+          LazyVStack(spacing: 6) {
             ForEach(realtime.navigation.teams) { team in
               let title = team.displayName.isEmpty ? team.name : team.displayName
+              let selected = team.id == selectedTeamID
               VStack(spacing: 4) {
                 Group {
                   if let data = realtime.teamIcons[team.id], let image = NSImage(data: data) {
                     Image(nsImage: image).resizable().scaledToFit()
                       .frame(width: 40, height: 40)
-                      .clipShape(RoundedRectangle(cornerRadius: 4))
+                      .clipShape(RoundedRectangle(cornerRadius: teamIconRadius, style: .continuous))
                   } else {
                     Text(String(title.prefix(2)).uppercased())
                       .font(.system(size: 14, weight: .semibold))
                       .foregroundStyle(.secondary)
                       .frame(width: 40, height: 40)
                       .background(Color.secondary.opacity(0.15))
-                      .clipShape(RoundedRectangle(cornerRadius: 4))
+                      .clipShape(RoundedRectangle(cornerRadius: teamIconRadius, style: .continuous))
                   }
                 }
-                .accessibilityLabel(title)
+                .padding(3)
+                .background {
+                  if selected {
+                    RoundedRectangle(cornerRadius: teamIconRadius + 3, style: .continuous)
+                      .strokeBorder(Color.accentColor, lineWidth: 2)
+                  }
+                }
                 .overlay(alignment: .topTrailing) {
-                  if realtime.synchronization.channels.contains(where: {
-                    $0.teamID == team.id && realtime.navigation.badges[$0.id]?.unread == true
-                  }) {
+                  if teamHasUnread(team.id) {
                     Image(systemName: "circle.fill")
                       .font(.system(size: 8))
                       .foregroundStyle(Color.green)
                       // Rasterize the badge so sidebar vibrancy cannot blend it with the icon.
                       .drawingGroup()
-                      .offset(x: 3, y: -3)
-                      .accessibilityLabel("Unread channels")
+                      .offset(x: 1, y: -1)
                   }
                 }
                 if showTeamLabels {
                   Text(title)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(selected ? .primary : .secondary)
                     .lineLimit(1)
-                    .frame(maxWidth: 65)
+                    .frame(maxWidth: 60)
                 }
               }
               .frame(maxWidth: .infinity, alignment: .center)
-              .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-              .listRowSeparator(.hidden)
+              // Marker on the column's leading edge, as in chat apps' folder rails.
+              .overlay(alignment: .leading) {
+                if selected {
+                  UnevenRoundedRectangle(bottomTrailingRadius: 2, topTrailingRadius: 2)
+                    .fill(Color.accentColor).frame(width: 3, height: 28)
+                }
+              }
+              .contentShape(Rectangle())
+              .onTapGesture { selectTeam(team.id) }
               .help(title)
-              .tag(team.id)
+              .accessibilityElement(children: .ignore)
+              .accessibilityLabel(title)
+              .accessibilityValue(
+                teamHasUnread(team.id) ? "Unread channels" : ""
+              )
+              .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+              .accessibilityAction { selectTeam(team.id) }
+              .id(team.id)
               .task { await realtime.loadTeamIcon(team.id) }
             }
           }
-          .listSectionSeparator(.hidden)
+          .padding(.vertical, 6)
         }
-        .listStyle(.plain)
-        .contentMargins(.horizontal, 0, for: .scrollContent)
+        .scrollIndicators(.never)
+        .focusable()
+        .focusEffectDisabled()
         .focused($focus, equals: .teams)
+        .onMoveCommand { direction in moveTeamSelection(direction) }
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("Teams")
         .overlay {
           if realtime.navigation.teams.isEmpty {
@@ -145,6 +197,7 @@ struct WorkspaceView: View {
           }
         }
       }
+      .chatBackground(.sidebar)
       .navigationSplitViewColumnWidth(65)
     } content: {
       VStack(spacing: 0) {
@@ -214,6 +267,7 @@ struct WorkspaceView: View {
           }
         }
         .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
         .focused($focus, equals: .channels)
         .accessibilityLabel("Channels and conversations")
         .overlay {
@@ -232,6 +286,7 @@ struct WorkspaceView: View {
           }
         }
       }
+      .chatBackground(.sidebar)
       .navigationSplitViewColumnWidth(min: 180, ideal: 240, max: 360)
     } detail: {
       Group {
@@ -315,12 +370,15 @@ struct WorkspaceView: View {
             description: Text("Choose a channel or direct message from the sidebar."))
         }
       }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .chatBackground()
       // Scoped to the detail column so items align with the message list, not the window.
       .toolbar { workspaceToolbar }
     }
     .navigationTitle("Mattermac")
     // The window title would sit between the account controls and the actions.
     .toolbar(removing: .title)
+    .chatToolbarBackground()
     .sheet(item: $settingsChannel) { channel in
       ChannelSettingsView(session: realtime.channelSettings, channel: channel)
     }
@@ -358,6 +416,9 @@ struct WorkspaceView: View {
     }
     .onChange(of: realtime.navigation.teams) { _, _ in alignTeam() }
     .onChange(of: selectedTeamID, initial: true) { _, id in realtime.preferredTeamID = id }
+    .onChange(of: groupMessagesByThread, initial: true) { _, enabled in
+      realtime.setGroupsByThread(enabled)
+    }
     .onChange(of: trustedIconDomainsText, initial: true) { _, text in
       realtime.trustedIconDomains = TrustedIconDomains.parse(text)
     }
@@ -370,11 +431,14 @@ struct WorkspaceView: View {
     }
     ToolbarItemGroup(placement: .primaryAction) {
       Button("Search messages", systemImage: "magnifyingglass") { showingSearch = true }
+        .help("Search messages (Shift+Command+F)")
       Button("New conversation", systemImage: "square.and.pencil") {
         showingNewConversation = true
       }
       .keyboardShortcut("n", modifiers: [.command, .shift])
+      .help("New conversation (Shift+Command+N)")
       Button("Reconnect", systemImage: "arrow.clockwise") { realtime.retry() }
+        .help("Reconnect to server (Option+Command+R)")
     }
   }
 

@@ -1,6 +1,14 @@
 import Foundation
 
 public enum MessagePresentation {
+  /// One-line preview of a quoted message: whitespace runs collapse to single spaces and
+  /// text longer than `limit` characters ends with an ellipsis.
+  public static func quoteSnippet(_ message: String, limit: Int = 160) -> String {
+    let collapsed = message.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    guard collapsed.count > limit, limit > 0 else { return collapsed }
+    return String(collapsed.prefix(limit)).trimmingCharacters(in: .whitespaces) + "…"
+  }
+
   public static func groups(_ post: MattermostPost, after previous: MattermostPost?) -> Bool {
     guard let previous, !post.isSystem, !previous.isSystem,
       previous.userID == post.userID, previous.channelID == post.channelID,

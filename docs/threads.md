@@ -13,6 +13,10 @@ and durable records scoped by both channel and root identifier. Normal quit wait
 for both draft writers. Existing account fencing, reauthentication and confirmed
 logout cleanup cover both composers. No additional dependencies were introduced.
 
+Settings > Always open threads in a new window skips the pane: open actions start a
+detached `ThreadSession` directly (`RealtimeSession.openDetachedThread`). A thread
+already in the pane moves out with its draft; an existing thread window is focused.
+
 ## History and synchronization
 
 The authenticated API request is `GET /api/v4/posts/{root_id}/thread`, with explicit
@@ -78,3 +82,25 @@ Evidence: `tmp/phase9/local-server.log`, `tmp/phase9/check.log` and
 `tmp/phase9/launch.log`. Full Release/Instruments memory and accessibility/visual
 acceptance remain unmeasured; the prior documented benchmark remains the latest
 memory evidence.
+
+## Group messages by thread
+
+Settings › **Group messages by thread** hides replies from channel timelines and
+moves roots of threads with unread replies to the bottom, under an "Unread threads"
+separator, with a green dot on the reply button. Opening a thread and reading its
+latest replies clears the mark and returns the root to its chronological place.
+Replies stay in the cache and the bounded channel window; grouping is presentation
+only, so a busy thread can leave few roots in a 200-post window.
+
+Turning the option on or off also writes the account's Collapsed Reply Threads
+display preference (`display_settings`/`collapsed_reply_threads`, `on`/`off`),
+the same setting official clients change. With grouping on, channel views send
+`collapsed_threads_supported=true`, so the server no longer marks every thread in
+the channel read. Unread state comes from
+`GET /users/{user_id}/teams/{team_id}/threads?unread=true&per_page=100` for each
+team (at most 20), `thread_updated`/`thread_read_changed` WebSocket events and
+`PUT …/threads/{thread_id}/read/{timestamp}` when a thread is read. Servers with
+collapsed reply threads disabled reject these calls; live replies from other users
+then still mark threads unread locally for the session. At most 200 unread threads
+are kept in memory and cleared on logout or when the option is turned off. Roots
+outside the loaded window are fetched individually, at most 8 at a time.

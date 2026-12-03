@@ -76,14 +76,9 @@ private final class NativeWebSocket: WebSocketConnection {
   }
 
   func ping() async throws {
-    try await withCheckedThrowingContinuation {
-      (continuation: CheckedContinuation<Void, any Error>) in
+    try await resumingOnce { complete in
       task.sendPing { error in
-        if error != nil {
-          continuation.resume(throwing: WebSocketFailure.disconnected)
-        } else {
-          continuation.resume()
-        }
+        complete(error == nil ? nil : WebSocketFailure.disconnected)
       }
     }
   }
@@ -92,6 +87,21 @@ private final class NativeWebSocket: WebSocketConnection {
     cancelled.withLock { $0 = true }
     task.cancel(with: .goingAway, reason: nil)
     session.invalidateAndCancel()
+  }
+}
+
+/// Bridges a callback that may fire more than once. URLSession can deliver the pong handler
+/// repeatedly when the network drops; resuming a continuation twice traps.
+func resumingOnce(
+  _ register: (@escaping @Sendable ((any Error)?) -> Void) -> Void
+) async throws {
+  try await withCheckedThrowingContinuation {
+    (continuation: CheckedContinuation<Void, any Error>) in
+    let pending = Mutex<CheckedContinuation<Void, any Error>?>(continuation)
+    register { error in
+      guard let continuation = pending.withLock({ $0.take() }) else { return }
+      if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+    }
   }
 }
 

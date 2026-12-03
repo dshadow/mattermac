@@ -7,9 +7,13 @@ struct MessageComposerView: View {
   let composition: MessageComposition
   let channelID: String
   var rootID: String = ""
+  /// Conversation posts searched when Up arrow in an empty composer edits the latest own message.
+  var editablePosts: () -> [MattermostPost] = { [] }
   @AppStorage("sendWithEnter") private var sendWithEnter = false
   @State private var retryID: UUID?
   @State private var choosingFiles = false
+  /// True only when a draft save outlasts a short grace period, so fast saves never flash.
+  @State private var showsSaving = false
 
   @State private var selectedSuggestion = 0
   /// Caret for the next programmatic text change, such as an accepted mention.
@@ -143,6 +147,7 @@ struct MessageComposerView: View {
           : ComposerCompletion(
             move: { moveSuggestion($0) }, accept: { accept(suggestionIndex) },
             cancel: dismissSuggestions),
+        editLatest: { available && composition.beginEditingLatest(in: editablePosts()) },
         placeCaret: pendingCaret,
         caretChanged: { text, caret in
           pendingCaret = nil
@@ -150,6 +155,7 @@ struct MessageComposerView: View {
         }
       )
       .frame(height: 80)
+      .background { ChatColorFill(.bubble, in: RoundedRectangle(cornerRadius: 10)) }
       .overlay(alignment: .topLeading) {
         if !suggestions.isEmpty {
           SuggestionList(
@@ -170,11 +176,19 @@ struct MessageComposerView: View {
           .labelStyle(.iconOnly).help("Attach files")
           .disabled(!available || composition.isUploading)
         Text(
-          composition.isSaving
+          showsSaving
             ? "Saving draft…"
             : (sendWithEnter ? "Return sends messages" : "Command+Return sends messages")
         )
         .font(.caption).foregroundStyle(.secondary)
+        .task(id: composition.isSaving) {
+          guard composition.isSaving else {
+            showsSaving = false
+            return
+          }
+          do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+          showsSaving = composition.isSaving
+        }
         Spacer()
         Button("Send") { Task { await composition.send() } }
           .help("Send message (Command+Return while editing)")
@@ -230,6 +244,8 @@ struct ComposerTextView: NSViewRepresentable {
   var uploadFiles: ([URL]) -> Void = { _ in }
   var accessibilityName = "Message text"
   var completion: ComposerCompletion? = nil
+  /// Up arrow in an empty editor; returns true when it opened a message for editing.
+  var editLatest: () -> Bool = { false }
   /// Caret applied when `text` is replaced from outside; nil puts it at the end.
   var placeCaret: Int? = nil
   /// Editor text and UTF-16 caret after every edit or selection change.
@@ -241,6 +257,8 @@ struct ComposerTextView: NSViewRepresentable {
   func makeNSView(context: Context) -> NSScrollView {
     let scroll = NSScrollView()
     scroll.hasVerticalScroller = true
+    // SwiftUI draws the rounded field so the conversation background shows around it.
+    scroll.drawsBackground = false
     let editor = AttachmentTextView()
     editor.isVerticallyResizable = true
     editor.autoresizingMask = [.width]
@@ -255,6 +273,7 @@ struct ComposerTextView: NSViewRepresentable {
     editor.insertionPointColor = .textColor
     editor.submit = submit
     editor.completion = completion
+    editor.editLatest = editLatest
     editor.sendWithEnter = sendWithEnter
     editor.isContinuousSpellCheckingEnabled = true
     editor.isAutomaticQuoteSubstitutionEnabled = false
@@ -280,6 +299,7 @@ struct ComposerTextView: NSViewRepresentable {
     (editor as? AttachmentTextView)?.uploadFiles = uploadFiles
     (editor as? AttachmentTextView)?.submit = submit
     (editor as? AttachmentTextView)?.completion = completion
+    (editor as? AttachmentTextView)?.editLatest = editLatest
     (editor as? AttachmentTextView)?.sendWithEnter = sendWithEnter
   }
 
@@ -313,6 +333,7 @@ struct ComposerTextView: NSViewRepresentable {
 final class AttachmentTextView: NSTextView {
   var submit: () -> Void = {}
   var completion: ComposerCompletion?
+  var editLatest: () -> Bool = { false }
   var sendWithEnter = false
   var pasteImage: (Data) -> Void = { _ in }
   var uploadFiles: ([URL]) -> Void = { _ in }
@@ -324,6 +345,12 @@ final class AttachmentTextView: NSTextView {
       .subtracting([.capsLock, .numericPad, .function])
     if let completion, isEditable, !hasMarkedText(), modifiers.isEmpty,
       completion.handle(keyCode: event.keyCode)
+    {
+      return
+    }
+    // Up arrow in an empty composer edits the latest own message, like Mattermost.
+    if event.keyCode == 126, modifiers.isEmpty, isEditable, !hasMarkedText(), string.isEmpty,
+      editLatest()
     {
       return
     }

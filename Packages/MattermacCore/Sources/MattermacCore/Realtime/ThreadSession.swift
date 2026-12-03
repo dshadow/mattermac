@@ -26,6 +26,13 @@ import Observation
   private var changes: [String: MattermostPost] = [:]
   private var deleted: Set<String> = []
   private var readers: Set<UUID> = []
+  /// Reports a thread read at its latest replies, for server thread read state.
+  var onRead: (@MainActor (_ rootID: String, _ channelID: String) -> Void)?
+
+  /// True while a window shows this thread's latest replies.
+  func isReadingLatest(_ rootID: String) -> Bool {
+    self.rootID == rootID && !readers.isEmpty && !browsingHistory
+  }
 
   public init(storage: AccountPersistence?) {
     self.storage = storage
@@ -95,7 +102,10 @@ import Observation
 
   public func setReading(_ reading: Bool, reader: UUID) {
     if reading { readers.insert(reader) } else { readers.remove(reader) }
-    if reading, !browsingHistory, let rootID { unread.remove(rootID) }
+    if reading, !browsingHistory, let rootID {
+      unread.remove(rootID)
+      if let channelID { onRead?(rootID, channelID) }
+    }
   }
 
   public func refresh() { load(older: false) }
@@ -174,7 +184,10 @@ import Observation
         } else {
           replies = Array(incoming.sorted(by: Self.order).suffix(200))
           browsingHistory = false
-          if !readers.isEmpty { unread.remove(rootID) }
+          if !readers.isEmpty {
+            unread.remove(rootID)
+            onRead?(rootID, channelID)
+          }
         }
         let advanced =
           cursor.map { cursor in

@@ -24,6 +24,25 @@ private func navigationChannel(type: String = "O", count: Int? = nil) -> Matterm
   #expect(NavigationSnapshot.badge(channel: navigationChannel(), member: mention).unread)
 }
 
+@Test func threadModeBadgesIgnoreRepliesUsingRootCounts() throws {
+  let member = try JSONDecoder().decode(
+    NavigationMembership.self,
+    from: Data(
+      (#"{"channel_id":"channel","msg_count":8,"mention_count":1,"#
+        + #""msg_count_root":5,"mention_count_root":0}"#).utf8))
+  var channel = navigationChannel(count: 10)
+  channel.totalMsgCountRoot = 5
+  let grouped = NavigationSnapshot.badge(channel: channel, member: member, collapsedThreads: true)
+  #expect(!grouped.unread)
+  #expect(grouped.mentions == 0)
+  #expect(grouped.messages == 0)
+  #expect(NavigationSnapshot.badge(channel: channel, member: member).unread)
+  channel.totalMsgCountRoot = 6
+  #expect(NavigationSnapshot.badge(channel: channel, member: member, collapsedThreads: true).unread)
+  channel.totalMsgCountRoot = nil
+  #expect(NavigationSnapshot.badge(channel: channel, member: member, collapsedThreads: true).unread)
+}
+
 @Test func groupsIncludeEveryChannelExactlyOnce() {
   #expect(ChannelGroup.allCases == [.favorites, .channels, .directMessages])
   for type in ["O", "P", "D", "G", "future"] {

@@ -18,6 +18,7 @@ struct ThreadWindowView: View {
       if let realtime, let thread, thread.rootID != nil {
         ThreadView(realtime: realtime, thread: thread, detached: true)
           .navigationTitle(title(realtime, thread))
+          .chatToolbarBackground()
       } else {
         ContentUnavailableView {
           Label("Thread unavailable", systemImage: "bubble.left.and.bubble.right")
@@ -36,23 +37,34 @@ struct ThreadWindowView: View {
     }
   }
 
+  private func summary(_ thread: ThreadSession) -> String {
+    thread.root.flatMap { ThreadTitle.summary(of: $0.message) } ?? "Thread"
+  }
+
   private func title(_ realtime: RealtimeSession, _ thread: ThreadSession) -> String {
     guard
       let channel = realtime.synchronization.channels.first(where: { $0.id == thread.channelID })
-    else { return "Thread" }
+    else { return summary(thread) }
     let userID = thread.composition.userID ?? ""
     let name = realtime.navigation.title(
       for: channel, currentUserID: userID,
       currentUsername: realtime.authors[userID]?.username ?? "")
-    return "Thread · " + name
+    return summary(thread) + " · " + name
   }
 }
 
 extension OpenWindowAction {
-  /// Focuses an existing thread window, otherwise opens the thread in the side panel.
+  /// Focuses an existing thread window. Otherwise opens the thread in the side panel,
+  /// or in a new window when the user prefers thread windows.
   @MainActor func thread(_ post: MattermostPost, in realtime: RealtimeSession) {
     if realtime.detachedThreads[post.threadID] != nil {
       self(id: ThreadWindowView.windowID, value: post.threadID)
+    } else if UserDefaults.standard.bool(forKey: AppStorageKey.openThreadsInNewWindow) {
+      Task {
+        if let rootID = await realtime.openDetachedThread(post) {
+          self(id: ThreadWindowView.windowID, value: rootID)
+        }
+      }
     } else {
       realtime.thread.open(post)
     }

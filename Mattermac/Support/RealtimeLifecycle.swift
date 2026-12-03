@@ -47,6 +47,10 @@ import os
     monitor.start(queue: DispatchQueue(label: "Mattermac.NetworkPath"))
   }
 
+  func applicationWillFinishLaunching(_ notification: Notification) {
+    AppAppearance.stored().apply()
+  }
+
   func applicationWillTerminate(_ notification: Notification) {
     realtime?.stop()
     monitor?.cancel()

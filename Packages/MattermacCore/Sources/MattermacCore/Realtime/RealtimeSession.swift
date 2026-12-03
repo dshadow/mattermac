@@ -36,6 +36,11 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   public let notifications = NotificationSession()
   public let search = MessageSearchSession()
   public let pinned = PinnedMessagesSession()
+  /// Unread threads for "Group messages by thread"; empty while grouping is off.
+  public let threadInbox = ThreadInbox()
+  public private(set) var groupsByThread = false
+  /// A Collapsed Reply Threads preference still to be written to the server.
+  private var pendingThreadPreference: Bool?
   public private(set) var cacheMessage: String?
   public private(set) var connectionMessage: String?
   public let storage: AccountPersistence?
@@ -263,6 +268,15 @@ private enum MembershipInvalidation: Error { case refreshRequired }
         })
       threadClient = client
       startThread(thread, client: client, credential: credential)
+      threadInbox.start(
+        client: client, credential: credential,
+        team: { [weak self] in self?.commandTeam(for: $0) },
+        expire: { [weak self] in
+          guard let self, self.credential == credential else { return }
+          let callback = self.unauthorized
+          self.stop()
+          callback?()
+        })
     }
     restart(reason: "start")
   }
@@ -281,6 +295,23 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       detachedThreads[rootID] = session
     }
     thread.close()
+    return rootID
+  }
+
+  /// Opens a thread directly in its own session for a separate window, skipping the side panel.
+  /// Moves the panel thread when it shows the same conversation, so its draft carries over.
+  /// Returns the root post ID that identifies the window, or nil when nothing can open.
+  public func openDetachedThread(_ post: MattermostPost) async -> String? {
+    guard !post.isSystem, post.deleteAt == 0 else { return nil }
+    let rootID = post.threadID
+    if thread.rootID == rootID, thread.root != nil { return await detachThread() }
+    if detachedThreads[rootID] == nil {
+      guard let client = threadClient, let credential else { return nil }
+      let session = ThreadSession(storage: storage)
+      startThread(session, client: client, credential: credential)
+      session.open(post)
+      detachedThreads[rootID] = session
+    }
     return rootID
   }
 
@@ -309,6 +340,9 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     _ session: ThreadSession, client: MattermostAPIClient, credential: SessionCredential
   ) {
     session.composition.commandTeam = { [weak self] in self?.commandTeam(for: $0) }
+    session.onRead = { [weak self] rootID, channelID in
+      self?.threadInbox.markRead(rootID, channelID: channelID)
+    }
     session.start(
       client: client, credential: credential,
       publish: { [weak self] post, deleted in
@@ -342,6 +376,8 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     composition.stop()
     thread.stop()
     for session in detachedThreads.values { session.stop() }
+    threadInbox.stop()
+    pendingThreadPreference = groupsByThread ? true : nil
     detachedThreads = [:]
     threadClient = nil
     cancelRun()
@@ -406,6 +442,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     var updated = channel
     let previous = synchronization.channels[index]
     updated.totalMsgCount = channel.totalMsgCount ?? previous.totalMsgCount
+    updated.totalMsgCountRoot = channel.totalMsgCountRoot ?? previous.totalMsgCountRoot
     updated.lastPostAt = channel.lastPostAt ?? previous.lastPostAt
     var channels = synchronization.channels
     channels[index] = updated
@@ -537,7 +574,8 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       let server = try MattermostServer(
         credential.serverAddress, allowInsecureLocalhost: allowInsecureLocalhost)
       let client = try makeClient(server)
-      try await client.viewChannel(channelID: receipt.channelID, token: credential.token)
+      try await client.viewChannel(
+        channelID: receipt.channelID, collapsedThreads: groupsByThread, token: credential.token)
       guard isCurrent(receipt.runID) else { return }
       acknowledgedRead = receipt
       readStateMessage = nil
@@ -1252,6 +1290,9 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       if event.event == "status_change" {
         status.observe(userID: event.data?.userID, status: event.data?.status)
       }
+      if ["thread_updated", "thread_read_changed"].contains(event.event ?? "") {
+        threadInbox.apply(event, teamIDs: navigation.teams.map(\.id))
+      }
       try checkPermissions(event, userID: userID)
       guard try await persist(event, current: current) else { continue }
       guard isCurrent(current) else { return }
@@ -1317,6 +1358,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     guard isCurrent(current) else { throw CancellationError() }
     state = .connected
     status.refresh()
+    refreshThreadInbox()
     connectionMessage = nil
     for session in allThreads {
       if let channelID = session.channelID, !channels.keys.contains(channelID) {
@@ -1460,7 +1502,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
               notificationMembers[member.channelID] = member
               if let channel = indexed[member.channelID] {
                 snapshot.badges[channel.id] = NavigationSnapshot.badge(
-                  channel: channel, member: member)
+                  channel: channel, member: member, collapsedThreads: groupsByThread)
               }
             }
             guard isCurrent(current) else { return }
@@ -1473,7 +1515,8 @@ private enum MembershipInvalidation: Error { case refreshRequired }
             let member = try await client.channelMember(
               channelID: channel.id, token: credential.token)
             notificationMembers[member.channelID] = member
-            snapshot.badges[channel.id] = NavigationSnapshot.badge(channel: channel, member: member)
+            snapshot.badges[channel.id] = NavigationSnapshot.badge(
+              channel: channel, member: member, collapsedThreads: groupsByThread)
             guard isCurrent(current) else { return }
           }
           let ids = Array(
@@ -1579,6 +1622,9 @@ private enum MembershipInvalidation: Error { case refreshRequired }
         session.observe(
           post, deleted: deleted, live: state == .connected && event.event == "posted")
       }
+      threadInbox.observe(
+        post, deleted: deleted, live: state == .connected && event.event == "posted",
+        reading: allThreads.contains { $0.isReadingLatest(post.rootID) })
       search.observe(post, deleted: deleted)
       pinned.observe(post, deleted: deleted)
     case "reaction_added", "reaction_removed":
@@ -1599,6 +1645,47 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     return true
   }
 
+  /// "Group messages by thread": hides replies from channel timelines and tracks unread threads.
+  /// Like the official clients, this also sets the account's Collapsed Reply Threads display
+  /// preference, so the server keeps per-thread read state instead of clearing it on channel view.
+  public func setGroupsByThread(_ enabled: Bool) {
+    guard enabled != groupsByThread else { return }
+    groupsByThread = enabled
+    threadInbox.setEnabled(enabled)
+    pendingThreadPreference = enabled
+    guard state == .connected else { return }
+    refreshThreadInbox()
+    // Channel badges switch between root-only and total counts.
+    scheduleNavigationRefresh(current: runID)
+  }
+
+  private func refreshThreadInbox() {
+    guard let credential, let client = threadClient else { return }
+    if let enabled = pendingThreadPreference {
+      pendingThreadPreference = nil
+      let current = runID
+      Task { [weak self] in
+        do {
+          try await client.setCollapsedReplyThreads(
+            enabled, userID: credential.userID, token: credential.token)
+          guard let self, self.isCurrent(current), enabled else { return }
+          // The server tracks threads from now on; read its current state.
+          self.threadInbox.refresh(teamIDs: self.navigation.teams.map(\.id))
+        } catch {
+          guard let self, self.isCurrent(current) else { return }
+          if error as? APIError == .unauthorized {
+            let callback = self.unauthorized
+            self.stop()
+            callback?()
+          } else {
+            if self.pendingThreadPreference == nil { self.pendingThreadPreference = enabled }
+          }
+        }
+      }
+    }
+    if groupsByThread { threadInbox.refresh(teamIDs: navigation.teams.map(\.id)) }
+  }
+
   private func acceptComposition(
     _ post: MattermostPost, deleted: Bool, credential: SessionCredential
   ) async throws {
@@ -1609,6 +1696,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       throw AuthenticationError.staleSession
     }
     for session in allThreads { session.observe(post, deleted: deleted, live: false) }
+    threadInbox.observe(post, deleted: deleted, live: false, reading: false)
     search.observe(post, deleted: deleted)
     pinned.observe(post, deleted: deleted)
     let encoded = String(decoding: try JSONEncoder().encode(post), as: UTF8.self)

@@ -6,6 +6,8 @@ Command+Return always sends. Marked IME text keeps its normal confirmation behav
 text selection, clipboard operations and native editing menus remain available.
 Own non-system messages expose Edit and confirmed Delete in the timeline context
 menu; all rows expose Copy message. Editing keeps the new-message draft intact.
+Up Arrow in an empty composer opens the newest own message of that channel or thread
+for editing; with no such message, or while suggestions show, the key acts normally.
 Edits stay in their dialog on errors; unfinished edit dialogs are not restored
 after restart. Server ownership, permissions and edit time limits remain authoritative.
 

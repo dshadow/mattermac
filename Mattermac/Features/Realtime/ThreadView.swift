@@ -10,13 +10,21 @@ struct ThreadView: View {
   @State private var reader = UUID()
   @State private var deleting: MattermostPost?
   @State private var nearBottom = true
+  @State private var scrollToRoot = 0
   @Environment(\.openWindow) private var openWindow
   @Environment(\.dismissWindow) private var dismissWindow
 
   var body: some View {
     VStack(spacing: 0) {
       HStack {
-        Text("Thread").font(.headline)
+        Button {
+          scrollToRoot += 1
+        } label: {
+          Text(title).font(.headline).lineLimit(1).truncationMode(.tail)
+        }
+        .buttonStyle(.plain).help("Scroll to first message")
+        .disabled(thread.root == nil)
+        .accessibilityHint("Scrolls to the first message")
         Spacer()
         Button("Latest replies", systemImage: "arrow.clockwise") { latest() }
           .labelStyle(.iconOnly).disabled(thread.isLoading)
@@ -41,7 +49,7 @@ struct ThreadView: View {
       ScrollViewReader { proxy in
         ScrollView {
           LazyVStack(alignment: .leading, spacing: 8) {
-            if let root = thread.root { row(root) }
+            if let root = thread.root { row(root).id("thread-root") }
             Divider()
             if thread.isLoading {
               ProgressView("Loading thread…").padding()
@@ -53,6 +61,9 @@ struct ThreadView: View {
           }
         }
         .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .onChange(of: scrollToRoot) { _, _ in
+          withAnimation { proxy.scrollTo("thread-root", anchor: .top) }
+        }
         .onScrollGeometryChange(for: Bool.self) { geometry in
           geometry.contentSize.height - geometry.visibleRect.maxY < 100
         } action: { _, value in
@@ -83,10 +94,14 @@ struct ThreadView: View {
       }
       Divider()
       if let channelID = thread.channelID, let rootID = thread.rootID {
-        MessageComposerView(composition: thread.composition, channelID: channelID, rootID: rootID)
-          .disabled(thread.root == nil)
+        MessageComposerView(
+          composition: thread.composition, channelID: channelID, rootID: rootID,
+          editablePosts: { (thread.root.map { [$0] } ?? []) + thread.replies }
+        )
+        .disabled(thread.root == nil)
       }
     }
+    .chatBackground()
     .accessibilityLabel("Message thread")
     .onAppear { thread.setReading(scenePhase == .active && nearBottom, reader: reader) }
     .onChange(of: scenePhase) { _, phase in
@@ -122,6 +137,10 @@ struct ThreadView: View {
     }
   }
 
+  private var title: String {
+    thread.root.flatMap { ThreadTitle.summary(of: $0.message) } ?? "Thread"
+  }
+
   private func latest() {
     nearBottom = true
     thread.setReading(scenePhase == .active, reader: reader)
@@ -137,8 +156,9 @@ struct ThreadView: View {
       attachments: thread.composition.attachments,
       postIcon: post.overrideIconURL.flatMap { realtime.postIcons[$0] },
       loadPostIcon: realtime.loadPostIcon,
-      presence: realtime.presence(for: post.userID),
-      reactorName: { realtime.authors[$0]?.displayName }, loadReactor: realtime.loadAuthor
+      presence: realtime.presence(for: post.userID), marksReplies: false,
+      reactorName: { realtime.authors[$0]?.displayName }, loadReactor: realtime.loadAuthor,
+      isOwn: post.userID == thread.composition.userID
     )
     .contextMenu {
       Button("Copy message") {

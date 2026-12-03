@@ -1,6 +1,32 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0] - 2026-12-03
+
+### Added
+
+- View > `Show/Hide Status Bar` toggles the connection status bar.
+- Settings > `Always open threads in a new window` opens threads in their own
+  window instead of the side panel.
+- Settings > `Appearance` switches between System (default), Light, and Dark.
+- Settings > Colors sets Light and Dark mode colors for the conversation
+  (including the toolbar), the channel list, message bubbles, and your own
+  bubbles. Reset Colors restores the defaults.
+- Settings > Group messages by thread hides thread replies from channels and moves
+  threads with unread replies to the bottom, marked with a green dot. It also
+  turns on Collapsed Reply Threads for your account.
+- Settings > Show messages in bubbles draws each message in a bubble, with reply
+  quotes for channel replies, in channels and threads. Show my messages on the right
+  aligns your own bubbles right.
+- Settings > Sort channels by name orders sidebar channels alphabetically.
+  Direct messages stay sorted by recent activity.
+- Up Arrow in an empty composer opens your latest message for editing.
+- Thread panels and windows are titled with the root message text, shortened to
+  its first sentence when long.
+
+### Fixed
+
+- The app no longer crashes when the internet connection drops or becomes unstable.
+- The send-shortcut hint under the composer no longer flickers while typing.
 
 ## [0.2.0] - 2026-12-01
 
@@ -16,10 +42,6 @@
 - Autocomplete keys: ↑/↓ to move, Tab or Return to accept, Esc to dismiss.
 - Reaction tooltips show who reacted, for example "You, Alice and 2 others
   reacted with :+1:".
-
-### Changed
-
-- The composer's Attach files button is icon-only, with a tooltip.
 
 ### Removed
 

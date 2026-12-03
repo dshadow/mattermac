@@ -6,6 +6,8 @@ struct MessageTimelineView: View {
   @Environment(\.openWindow) private var openWindow
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.controlActiveState) private var controlActiveState
+  @AppStorage(AppStorageKey.groupMessagesByThread) private var groupByThread = true
+  @AppStorage(AppStorageKey.messageBubbles) private var bubbles = true
   @State private var anchor = ScrollPosition(idType: String.self)
   @State private var nearBottom = true
   @State private var unseen = 0
@@ -15,7 +17,16 @@ struct MessageTimelineView: View {
   @State private var readerID = UUID()
   @State private var deleting: MattermostPost?
 
-  private var posts: [MattermostPost] { realtime.synchronization.posts }
+  /// Grouping hides replies and moves unread threads to the bottom.
+  private var arranged: (posts: [MattermostPost], unreadIDs: Set<String>) {
+    let all = realtime.synchronization.posts
+    guard groupByThread, let channelID = realtime.synchronization.selectedChannelID else {
+      return (all, [])
+    }
+    return ThreadGrouping.arrange(all, unread: realtime.threadInbox.unread(in: channelID))
+  }
+
+  private var posts: [MattermostPost] { arranged.posts }
 
   private var lastPostReactions: Set<MattermostReaction> {
     guard let id = posts.last?.id else { return [] }
@@ -30,6 +41,9 @@ struct MessageTimelineView: View {
   }
 
   var body: some View {
+    let timeline = arranged
+    let posts = timeline.posts
+    let roots = bubbles ? replyRoots : [:]
     VStack(spacing: 8) {
       if let error = realtime.historyMessage {
         HStack {
@@ -60,29 +74,38 @@ struct MessageTimelineView: View {
               .padding()
             }
             ForEach(Array(posts.enumerated()), id: \.element.id) { index, post in
+              let previous = index > 0 ? posts[index - 1] : nil
+              let unreadThread = timeline.unreadIDs.contains(post.id)
+              let startsUnread =
+                unreadThread && !(previous.map { timeline.unreadIDs.contains($0.id) } ?? false)
               // The separator shares the post's scroll identity so anchoring stays post-based.
               VStack(spacing: 0) {
-                if let day = MessagePresentation.dayTitle(
-                  post, after: index > 0 ? posts[index - 1] : nil)
+                if startsUnread {
+                  DaySeparatorView(title: "Unread threads")
+                } else if !unreadThread,
+                  let day = MessagePresentation.dayTitle(post, after: previous)
                 {
                   DaySeparatorView(title: day)
                 }
                 MessageRowView(
                   post: post,
-                  grouped: MessagePresentation.groups(
-                    post, after: index > 0 ? posts[index - 1] : nil),
+                  grouped: !unreadThread && MessagePresentation.groups(post, after: previous),
                   author: realtime.authors[post.userID], avatar: realtime.avatars[post.userID],
                   reactions: realtime.synchronization.reactions.filter { $0.postID == post.id },
                   emoji: realtime.messageEmoji, reactionSession: realtime.reactions,
                   reactionsEnabled: realtime.state == .connected,
                   attachments: realtime.composition.attachments,
                   replyCount: replyCount(post),
+                  unreadThread: unreadThread,
                   openThread: { openThread(post) },
                   postIcon: post.overrideIconURL.flatMap { realtime.postIcons[$0] },
                   loadPostIcon: realtime.loadPostIcon,
                   presence: realtime.presence(for: post.userID),
                   reactorName: { realtime.authors[$0]?.displayName },
-                  loadReactor: realtime.loadAuthor
+                  loadReactor: realtime.loadAuthor,
+                  isOwn: post.userID == realtime.composition.userID,
+                  endsGroup: endsGroup(at: index, in: posts, unreadIDs: timeline.unreadIDs),
+                  replyQuote: bubbles ? replyQuote(for: post, roots: roots) : nil
                 )
                 .contextMenu {
                   Button("Copy message") {
@@ -241,11 +264,42 @@ struct MessageTimelineView: View {
     }
   }
 
+  /// Loaded thread roots by ID, for reply quotes in bubble mode.
+  private var replyRoots: [String: MattermostPost] {
+    let all = realtime.synchronization.posts
+    let rootIDs = Set(all.lazy.map(\.rootID).filter { !$0.isEmpty })
+    guard !rootIDs.isEmpty else { return [:] }
+    return Dictionary(
+      all.lazy.filter { rootIDs.contains($0.id) }.map { ($0.id, $0) },
+      uniquingKeysWith: { first, _ in first })
+  }
+
+  /// The row is the last of its author run: the next row starts a new group or is absent.
+  private func endsGroup(at index: Int, in posts: [MattermostPost], unreadIDs: Set<String>)
+    -> Bool
+  {
+    guard index + 1 < posts.count else { return true }
+    let next = posts[index + 1]
+    return unreadIDs.contains(next.id) || !MessagePresentation.groups(next, after: posts[index])
+  }
+
+  private func replyQuote(for post: MattermostPost, roots: [String: MattermostPost])
+    -> ReplyQuote?
+  {
+    guard !post.rootID.isEmpty, let root = roots[post.rootID] else { return nil }
+    return ReplyQuote(
+      authorID: root.userID,
+      author: root.overrideUsername ?? realtime.authors[root.userID]?.displayName
+        ?? "Unknown author",
+      text: MessagePresentation.quoteSnippet(root.message))
+  }
+
   private func replyCount(_ post: MattermostPost) -> Int {
     if realtime.thread.rootID == post.id {
       return max(realtime.thread.root?.replyCount ?? 0, realtime.thread.replies.count)
     }
-    return max(post.replyCount ?? 0, posts.filter { $0.rootID == post.id }.count)
+    let loaded = realtime.synchronization.posts.filter { $0.rootID == post.id }.count
+    return max(post.replyCount ?? 0, loaded)
   }
 
   private func openThread(_ post: MattermostPost) { openWindow.thread(post, in: realtime) }

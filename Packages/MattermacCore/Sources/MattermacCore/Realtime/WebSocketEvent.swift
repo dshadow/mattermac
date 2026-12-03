@@ -39,15 +39,22 @@ public struct WebSocketEvent: Decodable, Sendable {
     public let postID: String?
     /// `user_updated` embeds the user object; only its identifier is retained.
     public let updatedUserID: String?
+    /// `thread_updated` embeds a thread response as JSON text.
+    public let thread: String?
+    /// `thread_read_changed` identifies one thread, or none when all threads were read.
+    public let threadID: String?
+    public let unreadReplies: Int64?
 
     struct UserReference: Decodable { let id: String }
 
     enum CodingKeys: String, CodingKey {
-      case post, reaction, status, mentions, user
+      case post, reaction, status, mentions, user, thread
       case userID = "user_id"
       case channelID = "channel_id"
       case teamID = "team_id"
       case postID = "post_id"
+      case threadID = "thread_id"
+      case unreadReplies = "unread_replies"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -61,6 +68,9 @@ public struct WebSocketEvent: Decodable, Sendable {
       mentions = try container.decodeIfPresent(String.self, forKey: .mentions)
       postID = try container.decodeIfPresent(String.self, forKey: .postID)
       updatedUserID = (try? container.decodeIfPresent(UserReference.self, forKey: .user))?.id
+      thread = try? container.decodeIfPresent(String.self, forKey: .thread)
+      threadID = try? container.decodeIfPresent(String.self, forKey: .threadID)
+      unreadReplies = try? container.decodeIfPresent(Int64.self, forKey: .unreadReplies)
     }
   }
 
@@ -84,7 +94,10 @@ public struct WebSocketEvent: Decodable, Sendable {
     ]
     // Targeting data only narrows invalidation. Unreadable data stays nil, which callers
     // treat conservatively as affecting the current account.
-    let targeting = ["user_removed", "leave_team", "channel_deleted", "user_updated"]
+    let targeting = [
+      "user_removed", "leave_team", "channel_deleted", "user_updated", "thread_updated",
+      "thread_read_changed",
+    ]
     if supported.contains(event ?? "") {
       data = try container.decodeIfPresent(Payload.self, forKey: .data)
     } else if targeting.contains(event ?? "") {

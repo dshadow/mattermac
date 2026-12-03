@@ -41,8 +41,11 @@ struct RealtimeView: View {
       }
       if let channelID = realtime.synchronization.selectedChannelID {
         Divider()
-        MessageComposerView(composition: realtime.composition, channelID: channelID)
+        MessageComposerView(
+          composition: realtime.composition, channelID: channelID,
+          editablePosts: { realtime.synchronization.posts })
       }
     }
+    .chatBackground()
   }
 }

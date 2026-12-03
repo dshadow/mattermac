@@ -188,3 +188,18 @@ private func directCredential() throws -> SessionCredential {
   #expect(requests.last?.httpMethod == "PUT")
   #expect(requests.last?.url?.path == "/chat/api/v4/users/me/preferences")
 }
+
+@Test func channelsSortByTitleNaturallyWithStableTies() throws {
+  let channels = try JSONDecoder().decode(
+    [MattermostChannel].self,
+    from: Data(
+      """
+      [{"id":"c","team_id":"t","name":"town-square","display_name":"Town Square","type":"O"},
+       {"id":"b","team_id":"t","name":"dev-10","display_name":"dev 10","type":"P"},
+       {"id":"a","team_id":"t","name":"dev-2","display_name":"Dev 2","type":"O"},
+       {"id":"e","team_id":"t","name":"same-2","display_name":"Same","type":"O"},
+       {"id":"d","team_id":"t","name":"same-1","display_name":"same","type":"O"}]
+      """.utf8))
+  let sorted = NavigationSnapshot.sortedByTitle(channels, title: \.displayName)
+  #expect(sorted.map(\.id) == ["a", "b", "d", "e", "c"])
+}

@@ -296,12 +296,16 @@ public struct MattermostAPIClient: Sendable {
   }
 
   /// Acknowledge only the visible channel, never the previous channel on navigation.
-  /// The timeline includes replies, so use the server's non-collapsed read semantics.
-  public func viewChannel(channelID: String, token: SessionToken) async throws {
+  /// Without thread grouping the timeline includes replies, so the server marks the channel's
+  /// threads read too. With grouping, threads keep their own read state.
+  public func viewChannel(
+    channelID: String, collapsedThreads: Bool = false, token: SessionToken
+  ) async throws {
     guard !channelID.isEmpty else { throw APIError.invalidConfiguration }
     _ = try await send(
       .viewChannel, path: ["channels", "members", "me", "view"], token: token,
-      body: encode(ChannelView(channelID: channelID)))
+      body: encode(
+        ChannelView(channelID: channelID, collapsedThreadsSupported: collapsedThreads)))
   }
 
   public func searchUsers(term: String, token: SessionToken) async throws -> [MattermostUser] {
@@ -406,6 +410,7 @@ public struct MattermostAPIClient: Sendable {
       .leaveChannel, .savePreferences, .setStatus, .setCustomStatus, .clearCustomStatus,
       .updateChannelNotifyProps, .addChannelMember, .removeChannelMember,
       .updateChannelMemberRoles, .patchChannel, .updateChannelPrivacy, .executeCommand,
+      .markThreadRead,
     ].contains(
       operation)
     var request = URLRequest(
@@ -422,7 +427,7 @@ public struct MattermostAPIClient: Sendable {
       ? "GET" : "POST"
     if [
       .editPost, .savePreferences, .setStatus, .setCustomStatus, .updateChannelNotifyProps,
-      .updateChannelMemberRoles, .patchChannel, .updateChannelPrivacy,
+      .updateChannelMemberRoles, .patchChannel, .updateChannelPrivacy, .markThreadRead,
     ]
     .contains(operation) {
       request.httpMethod = "PUT"
@@ -516,7 +521,7 @@ public struct MattermostAPIClient: Sendable {
 private struct ChannelView: Encodable {
   let channelID: String
   let prevChannelID = ""
-  let collapsedThreadsSupported = false
+  let collapsedThreadsSupported: Bool
 
   enum CodingKeys: String, CodingKey {
     case channelID = "channel_id"

@@ -10,6 +10,7 @@ struct MattermacApp: App {
   @Environment(\.openWindow) private var openWindow
 
   init() {
+    UserDefaults.standard.register(defaults: AppStorageKey.defaults)
     #if DEBUG
       let localTesting = CommandLine.arguments.contains("--local-test-server")
       let storagePath = localTesting ? "MattermacLocalTest/Accounts" : "Mattermac/Accounts"
@@ -69,7 +70,7 @@ struct MattermacApp: App {
     WindowGroup("Thread", id: ThreadWindowView.windowID, for: String.self) { $rootID in
       ThreadWindowView(realtime: session.realtime, rootID: rootID)
     }
-    .defaultSize(width: 520, height: 640)
+    .defaultSize(width: 780, height: 640)
     // Detached sessions live in memory only; restored windows would have nothing to show.
     .restorationBehavior(.disabled)
     Settings {

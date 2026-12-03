@@ -375,3 +375,27 @@ func timeoutRecoveryNeverAutomaticallyResubmits(accepted: Bool) async throws {
   #expect(requests.last?.httpMethod == "DELETE")
   try await f.storage.clear(for: f.account)
 }
+
+@Test @MainActor func upArrowEditingPicksNewestOwnMessageOnlyWhenOneExists() async throws {
+  let f = try await CompositionFixture()
+  func post(
+    _ id: String, user: String = "user", channel: String = "channel", at time: Int64,
+    deleted: Int64 = 0, type: String? = nil
+  ) -> MattermostPost {
+    MattermostPost(
+      id: id, userID: user, channelID: channel, rootID: "", message: id, createAt: time,
+      updateAt: time, deleteAt: deleted, hasReactions: false, type: type)
+  }
+  #expect(!f.composer.beginEditingLatest(in: [post("other", user: "someone", at: 9)]))
+  #expect(f.composer.editing == nil)
+  let posts = [
+    post("old", at: 1), post("mine", at: 2), post("theirs", user: "someone", at: 3),
+    post("gone", at: 4, deleted: 4), post("system", at: 5, type: "system_join_channel"),
+    post("elsewhere", channel: "other", at: 6),
+  ]
+  #expect(f.composer.beginEditingLatest(in: posts))
+  #expect(f.composer.editing?.id == "mine")
+  #expect(!f.composer.beginEditingLatest(in: [post("newer", at: 7)]))
+  #expect(f.composer.editing?.id == "mine")
+  try await f.storage.clear(for: f.account)
+}

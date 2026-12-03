@@ -150,6 +150,8 @@ public struct MattermostChannel: Codable, Sendable, Equatable, Identifiable {
   public var lastPostAt: Int64? = nil
   /// Markdown purpose line shown above the timeline; empty or absent when unset.
   public var header: String? = nil
+  /// Root-post count used for unread state while collapsed reply threads are on.
+  public var totalMsgCountRoot: Int? = nil
 
   enum CodingKeys: String, CodingKey {
     case id, name, type, header
@@ -157,6 +159,7 @@ public struct MattermostChannel: Codable, Sendable, Equatable, Identifiable {
     case displayName = "display_name"
     case totalMsgCount = "total_msg_count"
     case lastPostAt = "last_post_at"
+    case totalMsgCountRoot = "total_msg_count_root"
   }
 }
 

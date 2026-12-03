@@ -4,7 +4,13 @@ import SwiftUI
 struct CacheSettingsView: View {
   @AppStorage("sendWithEnter") private var sendWithEnter = false
   @AppStorage("showTeamLabels") private var showTeamLabels = false
+  @AppStorage(AppStorageKey.groupMessagesByThread) private var groupMessagesByThread = true
+  @AppStorage(AppStorageKey.sortChannelsByName) private var sortChannelsByName = true
+  @AppStorage(AppStorageKey.openThreadsInNewWindow) private var openThreadsInNewWindow = true
   @AppStorage("trustedIconDomains") private var trustedIconDomainsText = ""
+  @AppStorage(AppStorageKey.appearance) private var appearance = AppAppearance.system
+  @AppStorage(AppStorageKey.messageBubbles) private var messageBubbles = true
+  @AppStorage(AppStorageKey.ownMessagesOnRight) private var ownMessagesOnRight = true
   let persistence: AccountPersistence
   let activeChannelID: String?
   let notifications: NativeNotifications
@@ -23,7 +29,23 @@ struct CacheSettingsView: View {
           SignOutButton(session: session)
         }
       }
+      Picker("Appearance", selection: $appearance) {
+        ForEach(AppAppearance.allCases) { Text($0.title).tag($0) }
+      }
+      .onChange(of: appearance) { _, newValue in newValue.apply() }
+      Toggle("Show messages in bubbles", isOn: $messageBubbles)
+      if messageBubbles {
+        Toggle("Show my messages on the right", isOn: $ownMessagesOnRight)
+      }
+      ChatColorSettings(showsBubbles: messageBubbles)
       Toggle("Show team labels", isOn: $showTeamLabels)
+      Toggle("Sort channels by name", isOn: $sortChannelsByName)
+      Toggle("Group messages by thread", isOn: $groupMessagesByThread)
+      Text(
+        "Replies stay inside their threads. Threads with unread replies move to the bottom of the channel with a green dot. This also turns Collapsed Reply Threads on or off for your account, as in other Mattermost apps."
+      )
+      .font(.caption).foregroundStyle(.secondary)
+      Toggle("Always open threads in a new window", isOn: $openThreadsInNewWindow)
       Button("Enable Notifications…") { Task { await notifications.requestPermission() } }
       Text(notifications.permissionMessage).font(.caption).foregroundStyle(.secondary)
       Picker("Send message with", selection: $sendWithEnter) {

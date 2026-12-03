@@ -33,6 +33,7 @@ Mattermac is an independent project, not affiliated with Mattermost, Inc.
 | Action                     | Shortcut      |
 | -------------------------- | ------------- |
 | Send message               | ⌘ Return      |
+| Edit your last message     | ↑ (empty composer) |
 | New conversation           | ⇧ ⌘ N         |
 | Search messages            | ⇧ ⌘ F         |
 | Filter channels            | ⌘ F           |

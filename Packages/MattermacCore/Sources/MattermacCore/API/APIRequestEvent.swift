@@ -13,7 +13,7 @@ public enum APIOperation: String, Sendable {
     userStatuses, userStatus, setStatus, setCustomStatus, clearCustomStatus,
     updateChannelNotifyProps, channelMembers, addChannelMember, removeChannelMember,
     updateChannelMemberRoles, patchChannel, updateChannelPrivacy, pinnedPosts,
-    executeCommand, commandSuggestions, autocompleteUsers
+    executeCommand, commandSuggestions, autocompleteUsers, userThreads, markThreadRead
 }
 
 /// Fixed operation names and numeric metadata only. No account or server identifiers.

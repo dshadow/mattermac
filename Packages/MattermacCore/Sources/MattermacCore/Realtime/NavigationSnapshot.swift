@@ -5,12 +5,16 @@ public struct NavigationMembership: Decodable, Sendable {
   public let msgCount: Int
   public let mentionCount: Int
   public var notifyProps: [String: String]? = nil
+  public var msgCountRoot: Int? = nil
+  public var mentionCountRoot: Int? = nil
 
   enum CodingKeys: String, CodingKey {
     case channelID = "channel_id"
     case msgCount = "msg_count"
     case mentionCount = "mention_count"
     case notifyProps = "notify_props"
+    case msgCountRoot = "msg_count_root"
+    case mentionCountRoot = "mention_count_root"
   }
 }
 
@@ -76,15 +80,21 @@ public struct NavigationSnapshot: Sendable, Equatable {
     return channel.displayName.isEmpty ? channel.name : channel.displayName
   }
 
-  public static func badge(channel: MattermostChannel, member: NavigationMembership)
-    -> NavigationBadge
-  {
+  /// With collapsed reply threads, replies belong to the thread inbox, so only root posts
+  /// count toward channel unread state. Servers without root counts fall back to totals.
+  public static func badge(
+    channel: MattermostChannel, member: NavigationMembership, collapsedThreads: Bool = false
+  ) -> NavigationBadge {
     let muted = member.notifyProps?["mark_unread"] == "mention"
+    let useRoot =
+      collapsedThreads && channel.totalMsgCountRoot != nil && member.msgCountRoot != nil
+    let total = useRoot ? channel.totalMsgCountRoot : channel.totalMsgCount
+    let read = useRoot ? (member.msgCountRoot ?? 0) : member.msgCount
+    let mentionCount = useRoot ? (member.mentionCountRoot ?? 0) : member.mentionCount
     return NavigationBadge(
-      unread: (!muted && (channel.totalMsgCount.map { $0 > member.msgCount } ?? false))
-        || member.mentionCount > 0,
-      mentions: max(0, member.mentionCount),
-      messages: max(0, (channel.totalMsgCount ?? member.msgCount) - member.msgCount),
+      unread: (!muted && (total.map { $0 > read } ?? false)) || mentionCount > 0,
+      mentions: max(0, mentionCount),
+      messages: max(0, (total ?? read) - read),
       muted: muted)
   }
 
@@ -95,5 +105,20 @@ public struct NavigationSnapshot: Sendable, Equatable {
       }
       return $0.id < $1.id
     }
+  }
+
+  /// Orders channels by their visible title using Finder-style comparison.
+  public static func sortedByTitle(
+    _ channels: [MattermostChannel], title: (MattermostChannel) -> String
+  ) -> [MattermostChannel] {
+    channels.map { (channel: $0, title: title($0)) }
+      .sorted {
+        switch $0.title.localizedStandardCompare($1.title) {
+        case .orderedAscending: true
+        case .orderedDescending: false
+        case .orderedSame: $0.channel.id < $1.channel.id
+        }
+      }
+      .map(\.channel)
   }
 }

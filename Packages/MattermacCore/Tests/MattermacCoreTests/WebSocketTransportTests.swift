@@ -207,4 +207,19 @@ private final class LoopbackWebSocket: Sendable {
     }
     #expect(fixture.requests.withLock { $0.count } == 1)
   }
+
+  @Test func pingCompletionResumesOnlyOnceWhenCalledRepeatedly() async throws {
+    // URLSession can invoke the pong handler more than once when the network drops.
+    await #expect(throws: WebSocketFailure.disconnected) {
+      try await resumingOnce { complete in
+        complete(WebSocketFailure.disconnected)
+        complete(WebSocketFailure.disconnected)
+        complete(nil)
+      }
+    }
+    try await resumingOnce { complete in
+      complete(nil)
+      complete(WebSocketFailure.disconnected)
+    }
+  }
 }

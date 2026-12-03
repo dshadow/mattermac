@@ -585,6 +585,20 @@ import Observation
     editing = post
   }
 
+  /// Opens the newest own message in this conversation, as Up arrow does in an empty composer.
+  /// Returns false when nothing editable exists, so the key keeps its normal behavior.
+  @discardableResult
+  public func beginEditingLatest(in posts: [MattermostPost]) -> Bool {
+    guard !isBusy, editing == nil, let userID, let channelID else { return false }
+    let post = posts.filter {
+      $0.userID == userID && $0.channelID == channelID && !$0.isSystem && $0.deleteAt == 0
+    }
+    .max { $0.createAt < $1.createAt }
+    guard let post else { return false }
+    editing = post
+    return true
+  }
+
   public func cancelEditing() { editing = nil }
 
   public func edit(_ post: MattermostPost, message: String) async -> Bool {

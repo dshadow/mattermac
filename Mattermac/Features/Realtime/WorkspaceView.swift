@@ -87,9 +87,14 @@ struct WorkspaceView: View {
   /// Bubble mode rounds team icons to match bubbles and avatars.
   private var teamIconRadius: CGFloat { messageBubbles ? 12 : 4 }
 
+  /// Server badge plus unread followed threads, which root-only counts omit while grouping.
+  private func badge(for channelID: String) -> NavigationBadge? {
+    realtime.threadInbox.badge(realtime.navigation.badges[channelID], channelID: channelID)
+  }
+
   private func teamHasUnread(_ teamID: String) -> Bool {
     realtime.synchronization.channels.contains {
-      $0.teamID == teamID && realtime.navigation.badges[$0.id]?.unread == true
+      $0.teamID == teamID && badge(for: $0.id)?.unread == true
     }
   }
 
@@ -231,7 +236,7 @@ struct WorkspaceView: View {
                   realtime: realtime,
                   channel: channel,
                   title: title(for: channel),
-                  badge: realtime.navigation.badges[channel.id],
+                  badge: badge(for: channel.id),
                   presence: presence(for: channel),
                   peerID: peer,
                   customStatus: customStatus(for: peer)

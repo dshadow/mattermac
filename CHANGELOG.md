@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- The emoji picker has a skin tone selector. Emoji that support skin tones use
+  the chosen tone. The tone is saved to your Mattermost account and shared with
+  the official apps.
+- The emoji picker's top section shows your recently used emoji, most used first.
+  The list is saved to your Mattermost account and shared with the official apps.
+
 ## [0.3.0] - 2026-12-03
 
 ### Added

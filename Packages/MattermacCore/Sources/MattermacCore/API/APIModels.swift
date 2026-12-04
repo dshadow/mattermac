@@ -250,18 +250,29 @@ public struct MattermostPost: Codable, Sendable, Equatable, Identifiable {
 public struct ChannelPosts: Decodable, Sendable, Equatable {
   public let order: [String]
   public let posts: [String: MattermostPost]
+  /// Per-user `is_following` of thread roots, sent with collapsed reply threads. Kept apart
+  /// from posts so per-user state never reaches the shared post cache.
+  public let following: [String: Bool]
 
-  init(order: [String], posts: [String: MattermostPost]) {
+  init(order: [String], posts: [String: MattermostPost], following: [String: Bool] = [:]) {
     self.order = order
     self.posts = posts
+    self.following = following
   }
 
   enum CodingKeys: String, CodingKey { case order, posts }
+
+  private struct FollowState: Decodable {
+    let isFollowing: Bool?
+    enum CodingKeys: String, CodingKey { case isFollowing = "is_following" }
+  }
 
   public init(from decoder: any Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     order = try container.decode([String].self, forKey: .order)
     posts = try container.decode([String: MattermostPost].self, forKey: .posts)
+    let states = (try? container.decode([String: FollowState].self, forKey: .posts)) ?? [:]
+    following = states.compactMapValues(\.isFollowing)
     // Downstream windows index by post.id. Reject inconsistent dictionaries before
     // they can reach Dictionary(uniqueKeysWithValues:) or identify duplicate UI rows.
     guard posts.allSatisfy({ !$0.key.isEmpty && $0.key == $0.value.id }),
@@ -282,7 +293,8 @@ public struct ChannelPosts: Decodable, Sendable, Equatable {
     let ids = Set(kept.map(\.id))
     return ChannelPosts(
       order: order.filter { ids.contains($0) },
-      posts: Dictionary(uniqueKeysWithValues: kept.map { ($0.id, $0) }))
+      posts: Dictionary(uniqueKeysWithValues: kept.map { ($0.id, $0) }),
+      following: following.filter { ids.contains($0.key) })
   }
 }
 

@@ -13,6 +13,10 @@ import Observation
   public private(set) var notice: String?
   public private(set) var unread: Set<String> = []
   public private(set) var reactions: Set<MattermostReaction> = []
+  /// Server follow state of the open thread; nil until the latest replies load.
+  public private(set) var isFollowing: Bool?
+  public private(set) var isChangingFollow = false
+  private var followTask: Task<Void, Never>?
   private var reactionChanges: [MattermostReaction: Bool] = [:]
   public let composition: MessageComposition
   private let storage: AccountPersistence?
@@ -28,6 +32,8 @@ import Observation
   private var readers: Set<UUID> = []
   /// Reports a thread read at its latest replies, for server thread read state.
   var onRead: (@MainActor (_ rootID: String, _ channelID: String) -> Void)?
+  /// Reports a follow change the server accepted.
+  var onFollowChange: (@MainActor (_ rootID: String, _ following: Bool) -> Void)?
 
   /// True while a window shows this thread's latest replies.
   func isReadingLatest(_ rootID: String) -> Bool {
@@ -64,6 +70,10 @@ import Observation
     browsingHistory = false
     readers = []
     notice = nil
+    followTask?.cancel()
+    followTask = nil
+    isFollowing = nil
+    isChangingFollow = false
   }
 
   func stop() {
@@ -106,6 +116,42 @@ import Observation
       unread.remove(rootID)
       if let channelID { onRead?(rootID, channelID) }
     }
+  }
+
+  /// Follows or unfollows the open thread on the server, which tracks unread replies only for
+  /// followed threads while collapsed reply threads are on.
+  public func setFollowing(_ following: Bool) {
+    guard !isChangingFollow, let rootID, let channelID, let client, let token, let userID,
+      let team = composition.commandTeam?(channelID)
+    else { return }
+    isChangingFollow = true
+    notice = nil
+    followTask = Task { [weak self] in
+      do {
+        try await client.setThreadFollowing(
+          following, userID: userID, teamID: team, threadID: rootID, token: token)
+        guard let self, !Task.isCancelled, self.rootID == rootID else { return }
+        self.isChangingFollow = false
+        self.followTask = nil
+        self.isFollowing = following
+        self.onFollowChange?(rootID, following)
+      } catch {
+        guard let self, !Task.isCancelled, self.rootID == rootID else { return }
+        self.isChangingFollow = false
+        self.followTask = nil
+        if error as? APIError == .unauthorized {
+          self.expire?()
+        } else {
+          self.notice = "Could not \(following ? "follow" : "unfollow") thread. Try again."
+        }
+      }
+    }
+  }
+
+  /// A follow change from the server or another window.
+  func observeFollow(_ rootID: String, following: Bool) {
+    guard self.rootID == rootID, !isChangingFollow else { return }
+    isFollowing = following
   }
 
   public func refresh() { load(older: false) }
@@ -184,6 +230,8 @@ import Observation
         } else {
           replies = Array(incoming.sorted(by: Self.order).suffix(200))
           browsingHistory = false
+          // No thread membership omits the flag: not following.
+          if !isChangingFollow { isFollowing = page.following[rootID] ?? false }
           if !readers.isEmpty {
             unread.remove(rootID)
             onRead?(rootID, channelID)
@@ -234,6 +282,10 @@ import Observation
       unread.insert(post.rootID)
     }
     guard post.channelID == channelID, post.threadID == rootID else { return }
+    // Replying follows the thread on the server.
+    if live, !isDeleted, !post.rootID.isEmpty, post.userID == userID, isFollowing != nil {
+      observeFollow(post.rootID, following: true)
+    }
     if isLoading {
       if changes.count + deleted.count >= 1_000 {
         cancelLoad()

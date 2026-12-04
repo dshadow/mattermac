@@ -38,6 +38,7 @@ struct MattermacApp: App {
     Window("Mattermac", id: "main") {
       AuthenticationView(session: session)
         .frame(minWidth: 760, minHeight: 420)
+        .environment(session.realtime?.emojiPreferences)
         .onAppear {
           lifecycle.start(session.realtime)
           lifecycle.notifications.openWindow = { openWindow(id: "main") }
@@ -69,6 +70,7 @@ struct MattermacApp: App {
     }
     WindowGroup("Thread", id: ThreadWindowView.windowID, for: String.self) { $rootID in
       ThreadWindowView(realtime: session.realtime, rootID: rootID)
+        .environment(session.realtime?.emojiPreferences)
     }
     .defaultSize(width: 780, height: 640)
     // Detached sessions live in memory only; restored windows would have nothing to show.

@@ -104,6 +104,28 @@ private func threadList(_ entries: [(MattermostPost, Int64, Int64)]) throws -> D
   #expect(inbox.threads.isEmpty)
 }
 
+@Test @MainActor func unreadThreadsMarkTheirChannelBadgeUnreadUnlessMuted() async throws {
+  let root = inboxPost("root", time: 1)
+  let transport = InboxTransport(["/subpath/api/v4/posts/root": (200, try json(root))])
+  let inbox = try inboxFixture(transport)
+  let quiet = NavigationBadge(unread: false, mentions: 0)
+  #expect(inbox.badge(quiet, channelID: "channel") == quiet)
+
+  inbox.observe(inboxPost("r1", root: "root", time: 5), deleted: false, live: true, reading: false)
+  // Hidden until the root is known, matching the timeline.
+  #expect(inbox.badge(nil, channelID: "channel") == nil)
+  try await settle { inbox.threads["root"]?.root != nil }
+
+  #expect(inbox.badge(quiet, channelID: "channel")?.unread == true)
+  #expect(inbox.badge(nil, channelID: "channel")?.unread == true)
+  #expect(inbox.badge(quiet, channelID: "other") == quiet)
+  let muted = NavigationBadge(unread: false, mentions: 0, muted: true)
+  #expect(inbox.badge(muted, channelID: "channel") == muted)
+
+  inbox.markRead("root")
+  #expect(inbox.badge(quiet, channelID: "channel") == quiet)
+}
+
 @Test @MainActor func historyImportsAndDisabledGroupingDoNotCreateUnreadThreads() throws {
   let inbox = try inboxFixture(InboxTransport())
   inbox.observe(inboxPost("r1", root: "root"), deleted: false, live: false, reading: false)
@@ -213,4 +235,27 @@ private func threadList(_ entries: [(MattermostPost, Int64, Int64)]) throws -> D
   let view =
     try JSONSerialization.jsonObject(with: #require(requests.last?.httpBody)) as? [String: Any]
   #expect(view?["collapsed_threads_supported"] as? Bool == true)
+}
+
+@Test @MainActor func unfollowedThreadsDropAndIgnoreLiveRepliesUntilFollowedAgain() throws {
+  let inbox = try inboxFixture(InboxTransport())
+  inbox.observe(inboxPost("r1", root: "root", time: 5), deleted: false, live: true, reading: false)
+  #expect(inbox.threads["root"] != nil)
+
+  inbox.setFollowing("root", following: false)
+  #expect(inbox.threads["root"] == nil)
+  inbox.observe(inboxPost("r2", root: "root", time: 6), deleted: false, live: true, reading: false)
+  #expect(inbox.threads["root"] == nil)
+
+  // Replying follows the thread again on the server.
+  inbox.observe(
+    inboxPost("mine", root: "root", user: "me", time: 7), deleted: false, live: true,
+    reading: false)
+  inbox.observe(inboxPost("r3", root: "root", time: 8), deleted: false, live: true, reading: false)
+  #expect(inbox.threads["root"]?.unreadReplies == 1)
+
+  inbox.setFollowing("root", following: false)
+  inbox.setFollowing("root", following: true)
+  inbox.observe(inboxPost("r4", root: "root", time: 9), deleted: false, live: true, reading: false)
+  #expect(inbox.threads["root"]?.unreadReplies == 1)
 }

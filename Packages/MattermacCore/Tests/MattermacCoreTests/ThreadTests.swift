@@ -16,11 +16,19 @@ private actor ThreadTransport: HTTPTransport {
   var posts: [MattermostPost]
   var requests: [URLRequest] = []
   var paused = false
+  var following: Bool?
+  func setFollowing(_ value: Bool?) { following = value }
   init(_ posts: [MattermostPost]) { self.posts = posts }
   func pause(_ value: Bool) { paused = value }
   func replace(_ values: [MattermostPost]) { posts = values }
   func send(_ request: URLRequest) async throws -> HTTPResponse {
     requests.append(request)
+    if request.url!.lastPathComponent == "following" {
+      return HTTPResponse(
+        data: Data("{}".utf8),
+        response: HTTPURLResponse(
+          url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
     let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!.queryItems ?? []
     let before = query.first { $0.name == "fromPost" }?.value
     let time = Int64(query.first { $0.name == "fromCreateAt" }?.value ?? "0")!
@@ -30,9 +38,14 @@ private actor ThreadTransport: HTTPTransport {
     }.sorted { ($0.createAt, $0.id) > ($1.createAt, $1.id) }.prefix(100)
     let values = Array(replies) + posts.filter { $0.id == rootID }
     let indexed = Dictionary(uniqueKeysWithValues: values.map { ($0.id, $0) })
+    var encoded =
+      try JSONSerialization.jsonObject(with: JSONEncoder().encode(indexed)) as! [String: Any]
+    if let following, var root = encoded[rootID] as? [String: Any] {
+      root["is_following"] = following
+      encoded[rootID] = root
+    }
     let data = try JSONSerialization.data(withJSONObject: [
-      "order": values.map(\.id),
-      "posts": try JSONSerialization.jsonObject(with: JSONEncoder().encode(indexed)),
+      "order": values.map(\.id), "posts": encoded,
     ])
     while paused { try await Task.sleep(for: .milliseconds(1)) }
     return HTTPResponse(
@@ -144,4 +157,55 @@ private actor ThreadTransport: HTTPTransport {
   thread.stop()
   #expect(thread.unread.isEmpty)
   #expect(thread.rootID == nil)
+}
+
+@Test @MainActor func threadFollowStateLoadsTogglesAndFollowsOwnReplies() async throws {
+  let root = threadPost("root", root: "", time: 1)
+  let transport = ThreadTransport([root, threadPost("reply")])
+  await transport.setFollowing(nil)
+  let thread = try threadFixture(transport)
+  thread.composition.commandTeam = { _ in "team" }
+  var changes: [Bool] = []
+  thread.onFollowChange = { rootID, following in
+    #expect(rootID == "root")
+    changes.append(following)
+  }
+  thread.open(root)
+  try await waitForThread(thread)
+  // No membership: the server omits `is_following`.
+  #expect(thread.isFollowing == false)
+
+  thread.setFollowing(true)
+  #expect(thread.isChangingFollow)
+  for _ in 0..<2_000 where thread.isChangingFollow { try await Task.sleep(for: .milliseconds(1)) }
+  #expect(thread.isFollowing == true)
+  var request = try #require(await transport.requests.last)
+  #expect(request.httpMethod == "PUT")
+  #expect(request.url?.path == "/subpath/api/v4/users/me/teams/team/threads/root/following")
+
+  thread.setFollowing(false)
+  for _ in 0..<2_000 where thread.isChangingFollow { try await Task.sleep(for: .milliseconds(1)) }
+  #expect(thread.isFollowing == false)
+  request = try #require(await transport.requests.last)
+  #expect(request.httpMethod == "DELETE")
+  #expect(changes == [true, false])
+
+  await transport.setFollowing(true)
+  thread.refresh()
+  try await waitForThread(thread)
+  #expect(thread.isFollowing == true)
+
+  thread.observeFollow("other", following: false)
+  #expect(thread.isFollowing == true)
+  thread.observeFollow("root", following: false)
+  #expect(thread.isFollowing == false)
+  let mine = MattermostPost(
+    id: "mine", userID: "me", channelID: "channel", rootID: "root", message: "Mine",
+    createAt: 20, updateAt: 20, deleteAt: 0, hasReactions: false)
+  thread.observe(mine, deleted: false, live: true)
+  #expect(thread.isFollowing == true)
+
+  thread.close()
+  #expect(thread.isFollowing == nil)
+  thread.stop()
 }

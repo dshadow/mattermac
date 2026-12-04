@@ -89,6 +89,18 @@ extension MattermostAPIClient {
       token: token)
   }
 
+  /// Follows or unfollows a thread, so its replies do or do not count as unread for the user.
+  public func setThreadFollowing(
+    _ following: Bool, userID: String, teamID: String, threadID: String, token: SessionToken
+  ) async throws {
+    guard !userID.isEmpty, !teamID.isEmpty, !threadID.isEmpty else {
+      throw APIError.invalidConfiguration
+    }
+    _ = try await send(
+      following ? .followThread : .unfollowThread,
+      path: ["users", userID, "teams", teamID, "threads", threadID, "following"], token: token)
+  }
+
   /// The account-wide "Collapsed Reply Threads" display setting the official clients use.
   public func setCollapsedReplyThreads(_ enabled: Bool, userID: String, token: SessionToken)
     async throws

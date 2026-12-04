@@ -10,6 +10,7 @@ struct ReactionPickerView: View {
   @State private var searched: [String] = []
   @State private var notice: String?
   @State private var loading = false
+  @Environment(EmojiPreferences.self) private var preferences: EmojiPreferences?
 
   private struct Group: Identifiable {
     let id: String
@@ -17,6 +18,8 @@ struct ReactionPickerView: View {
     let symbol: String
     let names: [String]
   }
+
+  private var tone: EmojiSkinTone { preferences?.tone ?? .standard }
 
   private static let customTitle = "Custom"
   private static let symbols = [
@@ -41,10 +44,24 @@ struct ReactionPickerView: View {
   }
   /// Browsing mirrors Mattermost: frequent, standard categories, then server emoji last.
   private var groups: [Group] {
+    let tone = tone
+    return standardGroups.map {
+      Group(id: $0.id, title: $0.title, symbol: $0.symbol, names: $0.names.map(tone.apply))
+    } + customGroups
+  }
+  private var customGroups: [Group] {
+    custom.isEmpty
+      ? [] : [Group(id: Self.customTitle, title: Self.customTitle, symbol: "star", names: custom)]
+  }
+  private var standardGroups: [Group] {
     var result: [Group]
     if term.isEmpty {
+      // Suggestions fill in until the account has its own history.
+      let recent = preferences?.recent ?? []
       result = [
-        Group(id: "frequent", title: "Frequently used", symbol: "clock", names: Self.common)
+        recent.isEmpty
+          ? Group(id: "frequent", title: "Frequently used", symbol: "clock", names: Self.common)
+          : Group(id: "frequent", title: "Recently used", symbol: "clock", names: recent)
       ]
       result += Self.categories.map {
         Group(
@@ -56,8 +73,6 @@ struct ReactionPickerView: View {
         Group(id: "results", title: "Standard emoji", symbol: "magnifyingglass", names: matches)
       ]
     }
-    result.append(
-      Group(id: Self.customTitle, title: Self.customTitle, symbol: "star", names: custom))
     return result.filter { !$0.names.isEmpty }
   }
 
@@ -65,7 +80,11 @@ struct ReactionPickerView: View {
     let groups = groups
     ScrollViewReader { proxy in
       VStack(alignment: .leading, spacing: 10) {
-        Text("Add reaction").font(.headline)
+        HStack {
+          Text("Add reaction").font(.headline)
+          Spacer()
+          if let preferences { tonePicker(preferences) }
+        }
         TextField("Find emoji by name", text: $query)
           .textFieldStyle(.roundedBorder)
         if term.isEmpty {
@@ -119,13 +138,38 @@ struct ReactionPickerView: View {
     }
   }
 
+  private func pick(_ name: String) {
+    if let preferences { Task { await preferences.recordUse(name) } }
+    select(name)
+  }
+
+  private func tonePicker(_ preference: EmojiPreferences) -> some View {
+    HStack(spacing: 2) {
+      ForEach(EmojiSkinTone.allCases) { option in
+        Button {
+          Task { await preference.select(option) }
+        } label: {
+          Text(MessageInline.glyph(named: option.apply(to: "raised_hand")) ?? "✋")
+            .font(.system(size: 16)).frame(width: 24, height: 24)
+            .background(
+              RoundedRectangle(cornerRadius: 5)
+                .fill(option == tone ? Color.accentColor.opacity(0.25) : .clear))
+        }
+        .buttonStyle(.borderless)
+        .help("Skin tone: \(option.title)")
+        .accessibilityLabel("Skin tone \(option.title)")
+        .accessibilityAddTraits(option == tone ? .isSelected : [])
+      }
+    }
+  }
+
   private func section(_ group: Group) -> some View {
     VStack(alignment: .leading, spacing: 6) {
       Text(group.title).font(.caption).foregroundStyle(.secondary)
       LazyVGrid(columns: [GridItem(.adaptive(minimum: 38), spacing: 4)]) {
         ForEach(group.names, id: \.self) { name in
           Button {
-            select(name)
+            pick(name)
           } label: {
             ReactionEmojiView(name: name, store: emoji, size: 26).frame(width: 38, height: 38)
           }

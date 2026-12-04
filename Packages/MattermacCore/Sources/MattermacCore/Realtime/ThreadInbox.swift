@@ -29,7 +29,14 @@ public struct UnreadThread: Sendable, Equatable {
   static let maximumTeams = 20
   static let maximumRootLoads = 8
 
-  public private(set) var threads: [String: UnreadThread] = [:]
+  public private(set) var threads: [String: UnreadThread] = [:] {
+    didSet {
+      let ids = Set(threads.values.filter { $0.root != nil }.map(\.channelID))
+      if ids != unreadChannelIDs { unreadChannelIDs = ids }
+    }
+  }
+  /// Channels with an unread thread whose root is known, so the timeline can show it.
+  private var unreadChannelIDs: Set<String> = []
   public private(set) var isEnabled = false
   private var client: MattermostAPIClient?
   private var token: SessionToken?
@@ -42,6 +49,8 @@ public struct UnreadThread: Sendable, Equatable {
   private var epoch = UUID()
   private var refreshTask: Task<Void, Never>?
   private var loadingRoots: Set<String> = []
+  /// Threads unfollowed this session; live replies to them add no local hints.
+  private var unfollowed: Set<String> = []
   private var now: @Sendable () -> Date = { Date() }
 
   public init() {}
@@ -66,6 +75,7 @@ public struct UnreadThread: Sendable, Equatable {
     refreshTask?.cancel()
     refreshTask = nil
     loadingRoots = []
+    unfollowed = []
     threads = [:]
     client = nil
     token = nil
@@ -84,6 +94,7 @@ public struct UnreadThread: Sendable, Equatable {
       refreshTask?.cancel()
       refreshTask = nil
       loadingRoots = []
+      unfollowed = []
       threads = [:]
     }
   }
@@ -92,6 +103,15 @@ public struct UnreadThread: Sendable, Equatable {
   public func unread(in channelID: String) -> [UnreadThread] {
     threads.values.filter { $0.channelID == channelID }
       .sorted { ($0.lastReplyAt, $0.rootID) < ($1.lastReplyAt, $1.rootID) }
+  }
+
+  /// Root-only channel counts omit thread replies, so an unread thread marks its channel unread.
+  /// Muted channels keep their server badge.
+  public func badge(_ badge: NavigationBadge?, channelID: String) -> NavigationBadge? {
+    guard badge?.unread != true, badge?.muted != true, unreadChannelIDs.contains(channelID)
+    else { return badge }
+    return NavigationBadge(
+      unread: true, mentions: badge?.mentions ?? 0, messages: badge?.messages ?? 0)
   }
 
   /// Replaces local state with the server's unread threads of every listed team. A failing team
@@ -155,11 +175,13 @@ public struct UnreadThread: Sendable, Equatable {
     }
     guard !deleted else { return }
     // The server marks a thread read when the user replies to it.
+    // A new reply also follows it again.
     if post.userID == userID {
       threads[post.rootID] = nil
+      if (post.editAt ?? 0) == 0 { unfollowed.remove(post.rootID) }
       return
     }
-    guard live, !post.isSystem else { return }
+    guard live, !post.isSystem, !unfollowed.contains(post.rootID) else { return }
     if reading {
       markRead(post.rootID, channelID: post.channelID, at: post.createAt)
       return
@@ -174,6 +196,20 @@ public struct UnreadThread: Sendable, Equatable {
     threads[post.rootID] = thread
     threads = Self.bounded(threads)
     if threads[post.rootID]?.root == nil { loadRoot(post.rootID) }
+  }
+
+  /// The server tracks unread replies only for followed threads.
+  func setFollowing(_ rootID: String, following: Bool) {
+    guard isEnabled, !rootID.isEmpty else { return }
+    if following {
+      unfollowed.remove(rootID)
+    } else {
+      threads[rootID] = nil
+      if unfollowed.count >= Self.maximumCount, let any = unfollowed.first {
+        unfollowed.remove(any)
+      }
+      unfollowed.insert(rootID)
+    }
   }
 
   /// Supplies a root already loaded elsewhere, saving a request.
@@ -225,6 +261,8 @@ public struct UnreadThread: Sendable, Equatable {
         threads[thread.id] = nil
         return
       }
+      // The server sends unread thread updates only for followed threads.
+      unfollowed.remove(thread.id)
       let root = thread.post.flatMap { $0.deleteAt == 0 ? $0 : nil } ?? threads[thread.id]?.root
       guard let channelID = root?.channelID ?? threads[thread.id]?.channelID else { return }
       threads[thread.id] = UnreadThread(

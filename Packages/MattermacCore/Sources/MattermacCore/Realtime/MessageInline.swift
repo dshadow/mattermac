@@ -31,21 +31,18 @@ public enum MessageInline {
     return values
   }()
 
-  // Mattermost skin-tone suffixes; longer suffixes first so "medium_light" wins over "light".
-  private static let skinTones: [(suffix: String, modifier: Unicode.Scalar)] = [
-    ("_medium_light_skin_tone", "\u{1F3FC}"),
-    ("_medium_dark_skin_tone", "\u{1F3FE}"),
-    ("_light_skin_tone", "\u{1F3FB}"),
-    ("_medium_skin_tone", "\u{1F3FD}"),
-    ("_dark_skin_tone", "\u{1F3FF}"),
-  ]
+  // Longer suffixes first so "medium_light" wins over "light".
+  private static let skinTones = EmojiSkinTone.allCases
+    .filter { $0 != .standard }
+    .sorted { $0.rawValue.count > $1.rawValue.count }
 
   /// Resolves a Mattermost emoji name, including skin-tone variants such as
   /// `ok_hand_light_skin_tone`, to its Unicode glyph.
   public static func glyph(named name: String) -> String? {
     if let value = emoji[name] { return value }
-    guard let tone = skinTones.first(where: { name.hasSuffix($0.suffix) }),
-      let base = emoji[String(name.dropLast(tone.suffix.count))]
+    guard let tone = skinTones.first(where: { name.hasSuffix($0.rawValue) }),
+      let modifier = tone.modifier,
+      let base = emoji[String(name.dropLast(tone.rawValue.count))]
     else { return nil }
     var scalars = Array(base.unicodeScalars)
     guard let index = scalars.firstIndex(where: \.properties.isEmojiModifierBase) else {
@@ -55,7 +52,7 @@ public enum MessageInline {
     if index + 1 < scalars.count, scalars[index + 1] == "\u{FE0F}" {
       scalars.remove(at: index + 1)
     }
-    scalars.insert(tone.modifier, at: index + 1)
+    scalars.insert(modifier, at: index + 1)
     var result = ""
     result.unicodeScalars.append(contentsOf: scalars)
     return result

@@ -44,17 +44,22 @@ public struct WebSocketEvent: Decodable, Sendable {
     /// `thread_read_changed` identifies one thread, or none when all threads were read.
     public let threadID: String?
     public let unreadReplies: Int64?
+    /// `thread_follow_changed`: whether the user now follows `threadID`.
+    public let followState: Bool?
+    /// `preferences_changed`/`preferences_deleted` embed a preference array as JSON text.
+    public let preferences: String?
 
     struct UserReference: Decodable { let id: String }
 
     enum CodingKeys: String, CodingKey {
-      case post, reaction, status, mentions, user, thread
+      case post, reaction, status, mentions, user, thread, preferences
       case userID = "user_id"
       case channelID = "channel_id"
       case teamID = "team_id"
       case postID = "post_id"
       case threadID = "thread_id"
       case unreadReplies = "unread_replies"
+      case followState = "state"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -71,6 +76,8 @@ public struct WebSocketEvent: Decodable, Sendable {
       thread = try? container.decodeIfPresent(String.self, forKey: .thread)
       threadID = try? container.decodeIfPresent(String.self, forKey: .threadID)
       unreadReplies = try? container.decodeIfPresent(Int64.self, forKey: .unreadReplies)
+      followState = try? container.decodeIfPresent(Bool.self, forKey: .followState)
+      preferences = try? container.decodeIfPresent(String.self, forKey: .preferences)
     }
   }
 
@@ -96,7 +103,8 @@ public struct WebSocketEvent: Decodable, Sendable {
     // treat conservatively as affecting the current account.
     let targeting = [
       "user_removed", "leave_team", "channel_deleted", "user_updated", "thread_updated",
-      "thread_read_changed",
+      "thread_read_changed", "thread_follow_changed", "preferences_changed",
+      "preferences_deleted",
     ]
     if supported.contains(event ?? "") {
       data = try container.decodeIfPresent(Payload.self, forKey: .data)
@@ -113,6 +121,14 @@ public struct WebSocketEvent: Decodable, Sendable {
       RealtimeDiagnostics.decodingFailed("websocket-event", error: error)
       throw WebSocketFailure.malformedMessage
     }
+  }
+
+  /// Preferences carried by a preference event; empty when absent or unreadable.
+  var changedPreferences: [ConversationPreference] {
+    guard ["preferences_changed", "preferences_deleted"].contains(event ?? ""),
+      let value = data?.preferences
+    else { return [] }
+    return (try? embedded(value, as: [ConversationPreference].self)) ?? []
   }
 
   func embedded<Value: Decodable>(_ value: String?, as: Value.Type) throws -> Value {

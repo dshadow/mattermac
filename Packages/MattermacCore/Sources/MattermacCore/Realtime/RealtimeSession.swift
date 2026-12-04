@@ -31,6 +31,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   public let channelMembers = ChannelMembersSession()
   public let channelSettings = ChannelSettingsSession()
   public let messageEmoji = MessageEmojiStore()
+  public let emojiPreferences = EmojiPreferences()
   public let reactions = ReactionSession()
   public let status = StatusSession()
   public let notifications = NotificationSession()
@@ -152,7 +153,10 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       credential.serverAddress, allowInsecureLocalhost: allowInsecureLocalhost),
       let client = try? makeClient(server)
     {
-      if let token = try? credential.token { messageEmoji.start(client: client, token: token) }
+      if let token = try? credential.token {
+        messageEmoji.start(client: client, token: token)
+        emojiPreferences.start(client: client, userID: credential.userID, token: token)
+      }
       reactions.start(
         client: client, credential: credential,
         publish: { [weak self] reaction, added, channelID in
@@ -323,6 +327,12 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     session.stop()
   }
 
+  /// Keeps every window showing the thread and the unread inbox in step with its follow state.
+  private func observeThreadFollow(_ rootID: String, following: Bool) {
+    for session in allThreads { session.observeFollow(rootID, following: following) }
+    threadInbox.setFollowing(rootID, following: following)
+  }
+
   /// Channel team first; direct and group messages use the selected or first team.
   func commandTeam(for channelID: String) -> String? {
     if let team = synchronization.channels.first(where: { $0.id == channelID })?.teamID,
@@ -342,6 +352,9 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     session.composition.commandTeam = { [weak self] in self?.commandTeam(for: $0) }
     session.onRead = { [weak self] rootID, channelID in
       self?.threadInbox.markRead(rootID, channelID: channelID)
+    }
+    session.onFollowChange = { [weak self] rootID, following in
+      self?.observeThreadFollow(rootID, following: following)
     }
     session.start(
       client: client, credential: credential,
@@ -370,6 +383,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     reactions.stop()
     status.stop()
     messageEmoji.stop()
+    emojiPreferences.stop()
     directMessages.stop()
     channelMembers.stop()
     channelSettings.stop()
@@ -1283,6 +1297,10 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       {
         notifications.invalidateSettings()
       }
+      let preferences = event.changedPreferences
+      if !preferences.isEmpty {
+        emojiPreferences.observe(preferences, deleted: event.event == "preferences_deleted")
+      }
       if event.event == "user_updated" {
         invalidateAuthor(event.data?.updatedUserID)
         status.observeProfileChange(userID: event.data?.updatedUserID)
@@ -1292,6 +1310,11 @@ private enum MembershipInvalidation: Error { case refreshRequired }
       }
       if ["thread_updated", "thread_read_changed"].contains(event.event ?? "") {
         threadInbox.apply(event, teamIDs: navigation.teams.map(\.id))
+      }
+      if event.event == "thread_follow_changed", let id = event.data?.threadID, !id.isEmpty,
+        let following = event.data?.followState
+      {
+        observeThreadFollow(id, following: following)
       }
       try checkPermissions(event, userID: userID)
       guard try await persist(event, current: current) else { continue }
@@ -1359,6 +1382,8 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     state = .connected
     status.refresh()
     refreshThreadInbox()
+    // Each (re)connect catches tone changes missed while offline and retries unsaved choices.
+    Task { [emojiPreferences] in await emojiPreferences.load() }
     connectionMessage = nil
     for session in allThreads {
       if let channelID = session.channelID, !channels.keys.contains(channelID) {

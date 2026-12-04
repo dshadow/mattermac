@@ -26,6 +26,22 @@ struct ThreadView: View {
         .disabled(thread.root == nil)
         .accessibilityHint("Scrolls to the first message")
         Spacer()
+        // The server tracks follows only with grouped (collapsed reply) threads.
+        if realtime.threadInbox.isEnabled, let following = thread.isFollowing {
+          Button(
+            following ? "Unfollow thread" : "Follow thread",
+            systemImage: following ? "eye.fill" : "eye"
+          ) {
+            thread.setFollowing(!following)
+          }
+          .labelStyle(.iconOnly)
+          .help(
+            following
+              ? "Following: new replies mark this thread unread. Click to unfollow."
+              : "Not following: new replies stay quiet. Click to follow."
+          )
+          .disabled(thread.isChangingFollow)
+        }
         Button("Latest replies", systemImage: "arrow.clockwise") { latest() }
           .labelStyle(.iconOnly).disabled(thread.isLoading)
         if !detached {

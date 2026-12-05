@@ -1,8 +1,12 @@
 # Message search
 
-Open **Search messages** in the toolbar or choose **Conversation → Search Messages**
-(Shift-Command-F). Enter a query and press Return or Search. Search covers teams and
-conversations visible to your authenticated account. Results show conversation names
+Choose **Conversation → Search Messages** (Command-F). Enter a query and press Return
+or Search. Search covers teams and conversations visible to your authenticated account.
+**Search in** starts with the open conversation, or with the thread when Command-F is
+pressed in a thread window; it also offers all teams or one team. Conversation and
+thread scopes add `in:<channel name>` to the query and drop any result outside the
+conversation or thread; the server cannot search within one thread, so a thread page
+can show fewer results than the server returned. Results show conversation names
 when already available, message text, and dates; no profile, avatar, attachment, or
 reaction requests run for result rows.
 

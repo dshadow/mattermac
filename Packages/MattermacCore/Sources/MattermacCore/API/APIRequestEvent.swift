@@ -14,7 +14,8 @@ public enum APIOperation: String, Sendable {
     updateChannelNotifyProps, channelMembers, addChannelMember, removeChannelMember,
     updateChannelMemberRoles, patchChannel, updateChannelPrivacy, pinnedPosts,
     executeCommand, commandSuggestions, autocompleteUsers, userThreads, markThreadRead,
-    followThread, unfollowThread
+    followThread, unfollowThread, teamMembers, listTeams, joinTeam, leaveTeam, patchTeam,
+    createTeam
 }
 
 /// Fixed operation names and numeric metadata only. No account or server identifiers.

@@ -4,6 +4,7 @@ import SwiftUI
 struct ReactionPickerView: View {
   let session: ReactionSession
   let emoji: MessageEmojiStore?
+  var title = "Add reaction"
   let select: (String) -> Void
   @State private var query = ""
   @State private var catalog: [String] = []
@@ -81,7 +82,7 @@ struct ReactionPickerView: View {
     ScrollViewReader { proxy in
       VStack(alignment: .leading, spacing: 10) {
         HStack {
-          Text("Add reaction").font(.headline)
+          Text(title).font(.headline)
           Spacer()
           if let preferences { tonePicker(preferences) }
         }

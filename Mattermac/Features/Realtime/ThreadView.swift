@@ -11,40 +11,21 @@ struct ThreadView: View {
   @State private var deleting: MattermostPost?
   @State private var nearBottom = true
   @State private var scrollToRoot = 0
+  /// Post that a link inside this thread points to; scrolled to and briefly highlighted.
+  @State private var focusedPostID: String?
+  @Environment(\.messageLinks) private var links
   @Environment(\.openWindow) private var openWindow
   @Environment(\.dismissWindow) private var dismissWindow
 
   var body: some View {
     VStack(spacing: 0) {
-      HStack {
-        Button {
-          scrollToRoot += 1
-        } label: {
-          Text(title).font(.headline).lineLimit(1).truncationMode(.tail)
-        }
-        .buttonStyle(.plain).help("Scroll to first message")
-        .disabled(thread.root == nil)
-        .accessibilityHint("Scrolls to the first message")
-        Spacer()
-        // The server tracks follows only with grouped (collapsed reply) threads.
-        if realtime.threadInbox.isEnabled, let following = thread.isFollowing {
-          Button(
-            following ? "Unfollow thread" : "Follow thread",
-            systemImage: following ? "eye.fill" : "eye"
-          ) {
-            thread.setFollowing(!following)
-          }
-          .labelStyle(.iconOnly)
-          .help(
-            following
-              ? "Following: new replies mark this thread unread. Click to unfollow."
-              : "Not following: new replies stay quiet. Click to follow."
-          )
-          .disabled(thread.isChangingFollow)
-        }
-        Button("Latest replies", systemImage: "arrow.clockwise") { latest() }
-          .labelStyle(.iconOnly).disabled(thread.isLoading)
-        if !detached {
+      // Thread windows show the title and actions in the window toolbar instead.
+      if !detached {
+        HStack {
+          titleButton
+          Spacer()
+          followButton
+          latestButton
           Button("Open thread in new window", systemImage: "macwindow.badge.plus") {
             Task {
               if let rootID = await realtime.detachThread() {
@@ -56,9 +37,9 @@ struct ThreadView: View {
           .disabled(thread.root == nil)
           Button("Close thread", systemImage: "xmark") { thread.close() }
             .labelStyle(.iconOnly)
-        }
-      }.padding()
-      Divider()
+        }.padding()
+        Divider()
+      }
       if let notice = thread.notice {
         Text(notice).font(.callout).foregroundStyle(.secondary).padding()
       }
@@ -80,6 +61,17 @@ struct ThreadView: View {
         .onChange(of: scrollToRoot) { _, _ in
           withAnimation { proxy.scrollTo("thread-root", anchor: .top) }
         }
+        .onChange(of: focusedPostID) { _, id in
+          guard let id else { return }
+          let target = id == thread.rootID ? "thread-root" : id
+          withAnimation { proxy.scrollTo(target, anchor: .center) }
+        }
+        .task(id: focusedPostID) {
+          guard focusedPostID != nil else { return }
+          try? await Task.sleep(for: .seconds(2))
+          withAnimation { focusedPostID = nil }
+        }
+        .environment(\.messageLinks, threadLinks)
         .onScrollGeometryChange(for: Bool.self) { geometry in
           geometry.contentSize.height - geometry.visibleRect.maxY < 100
         } action: { _, value in
@@ -112,12 +104,36 @@ struct ThreadView: View {
       if let channelID = thread.channelID, let rootID = thread.rootID {
         MessageComposerView(
           composition: thread.composition, channelID: channelID, rootID: rootID,
-          editablePosts: { (thread.root.map { [$0] } ?? []) + thread.replies }
+          editablePosts: { (thread.root.map { [$0] } ?? []) + thread.replies },
+          reactions: realtime.reactions, emoji: realtime.messageEmoji
         )
         .disabled(thread.root == nil)
       }
     }
     .chatBackground()
+    .toolbar {
+      if detached {
+        ToolbarItem(placement: .navigation) {
+          HStack(spacing: 10) {
+            titleButton
+            if let channelName {
+              Divider().frame(height: 24)
+              Text(channelName)
+                .font(.callout).foregroundStyle(.secondary).lineLimit(1)
+            }
+          }
+          // Toolbar items take their ideal width; a long summary would push the item out.
+          .frame(minWidth: 120, idealWidth: 420, maxWidth: 520, alignment: .leading)
+        }
+        .sharedBackgroundVisibility(.hidden)
+        // Pushes the actions to the trailing edge, away from the title.
+        ToolbarSpacer(.flexible)
+        ToolbarItemGroup {
+          followButton
+          latestButton
+        }
+      }
+    }
     .accessibilityLabel("Message thread")
     .onAppear { thread.setReading(scenePhase == .active && nearBottom, reader: reader) }
     .onChange(of: scenePhase) { _, phase in
@@ -134,7 +150,9 @@ struct ThreadView: View {
         set: { if $0 == nil { thread.composition.cancelEditing() } }
       )
     ) { post in
-      MessageEditView(composition: thread.composition, post: post)
+      MessageEditView(
+        composition: thread.composition, post: post, reactions: realtime.reactions,
+        emoji: realtime.messageEmoji)
     }
     .alert(
       "Delete reply?",
@@ -157,10 +175,76 @@ struct ThreadView: View {
     thread.root.flatMap { ThreadTitle.summary(of: $0.message) } ?? "Thread"
   }
 
+  /// Name of the thread's conversation, shown beside the title in thread windows.
+  private var channelName: String? {
+    guard
+      let channel = realtime.synchronization.channels.first(where: { $0.id == thread.channelID })
+    else { return nil }
+    let userID = thread.composition.userID ?? ""
+    return realtime.navigation.title(
+      for: channel, currentUserID: userID,
+      currentUsername: realtime.authors[userID]?.username ?? "")
+  }
+
+  private var titleButton: some View {
+    Button {
+      scrollToRoot += 1
+    } label: {
+      Text(title).font(.headline).lineLimit(1).truncationMode(.tail)
+    }
+    .buttonStyle(.plain).help("Scroll to first message")
+    .disabled(thread.root == nil)
+    .accessibilityHint("Scrolls to the first message")
+  }
+
+  /// The server tracks follows only with grouped (collapsed reply) threads.
+  @ViewBuilder private var followButton: some View {
+    if realtime.threadInbox.isEnabled, let following = thread.isFollowing {
+      Button(
+        following ? "Unfollow thread" : "Follow thread",
+        systemImage: following ? "eye.fill" : "eye"
+      ) {
+        thread.setFollowing(!following)
+      }
+      .labelStyle(.iconOnly)
+      .help(
+        following
+          ? "Following: new replies mark this thread unread. Click to unfollow."
+          : "Not following: new replies stay quiet. Click to follow."
+      )
+      .disabled(thread.isChangingFollow)
+    }
+  }
+
+  private var latestButton: some View {
+    Button("Latest replies", systemImage: "arrow.clockwise") { latest() }
+      .labelStyle(.iconOnly).disabled(thread.isLoading)
+      .help("Latest replies")
+  }
+
   private func latest() {
     nearBottom = true
     thread.setReading(scenePhase == .active, reader: reader)
     thread.refresh()
+  }
+
+  /// Links to a loaded post of this thread scroll here; any other link navigates as usual.
+  private var threadLinks: MessageLinks? {
+    guard let links else { return nil }
+    let thread = thread
+    let realtime = realtime
+    let focus = $focusedPostID
+    return MessageLinks(
+      permalink: links.permalink,
+      open: { url in
+        if let id = realtime.permalinkPostID(url),
+          id == thread.rootID || thread.replies.contains(where: { $0.id == id })
+        {
+          focus.wrappedValue = id
+          return true
+        }
+        return links.open(url)
+      })
   }
 
   private func row(_ post: MattermostPost) -> some View {
@@ -175,6 +259,10 @@ struct ThreadView: View {
       presence: realtime.presence(for: post.userID), marksReplies: false,
       reactorName: { realtime.authors[$0]?.displayName }, loadReactor: realtime.loadAuthor,
       isOwn: post.userID == thread.composition.userID
+    )
+    .background(
+      focusedPostID == post.id ? Color.accentColor.opacity(0.15) : .clear,
+      in: RoundedRectangle(cornerRadius: 6)
     )
     .contextMenu {
       Button("Copy message") {

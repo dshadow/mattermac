@@ -181,3 +181,14 @@ private struct IconHTTP: HTTPTransport {
   #expect(TrustedIconDomains.suggestion(forServer: "https://example.com/chat") == "example.com")
   #expect(TrustedIconDomains.suggestion(forServer: "https://127.0.0.1") == nil)
 }
+
+@Test func trustedIconDomainsAddAndRemoveListRows() {
+  #expect(TrustedIconDomains.adding(" *.Example.COM ", to: "") == "example.com")
+  #expect(TrustedIconDomains.adding("cdn.net", to: "example.com") == "example.com, cdn.net")
+  let duplicate = TrustedIconDomains.adding("example.com", to: "example.com, cdn.net")
+  #expect(duplicate == "example.com, cdn.net")
+  #expect(TrustedIconDomains.adding("10.0.0.1", to: "example.com") == nil)
+  #expect(TrustedIconDomains.adding("", to: "example.com") == nil)
+  #expect(TrustedIconDomains.removing("example.com", from: "example.com, cdn.net") == "cdn.net")
+  #expect(TrustedIconDomains.removing("cdn.net", from: "cdn.net") == "")
+}

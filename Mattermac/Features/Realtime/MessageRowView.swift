@@ -35,6 +35,7 @@ struct MessageRowView: View {
   @AppStorage(AppStorageKey.messageBubbles) private var bubbles = true
   @AppStorage(AppStorageKey.ownMessagesOnRight) private var ownOnRight = true
   @State private var hovering = false
+  @Environment(\.messageLinks) private var links
 
   private var usesBubble: Bool { bubbles && !post.isSystem }
   private var trailingBubble: Bool { usesBubble && isOwn && ownOnRight }
@@ -177,10 +178,15 @@ struct MessageRowView: View {
   }
 
   /// Bubble actions stay out of the way until hover, unless the thread has replies to show.
+  /// Hover actions stack above the reply button, so the reply count stays next to the bubble.
   private var bubbleActions: some View {
+    VStack(alignment: trailingBubble ? .trailing : .leading, spacing: 0) {
+      hoverActions
+      replyButton
+        .opacity(hovering || replyCount > 0 || unreadThread ? 1 : 0)
+    }
     // Fixed size: the high-priority bubble must not squeeze the reply count into a column.
-    actions.fixedSize()
-      .opacity(hovering || replyCount > 0 || unreadThread ? 1 : 0)
+    .fixedSize()
   }
 
   private func quote(_ quote: ReplyQuote) -> some View {
@@ -255,37 +261,53 @@ struct MessageRowView: View {
   // Header actions sit close together; each keeps a small padded hit area.
   private var actions: some View {
     HStack(spacing: 0) {
+      hoverActions
+      replyButton
+    }
+  }
+
+  /// Add reaction and Copy link, shown only on hover. Hidden, not removed, so the other
+  /// actions do not shift when the pointer arrives.
+  private var hoverActions: some View {
+    HStack(spacing: 0) {
       if !post.isSystem, let reactionSession {
         AddReactionButton(
           post: post, session: reactionSession, emoji: emoji, enabled: reactionsEnabled)
       }
-      if !post.isSystem, let openThread {
-        // Reply in thread button
-        Button {
-          openThread()
-        } label: {
-          HStack(spacing: 5) {
-            Image(systemName: "arrow.turn.up.left").imageScale(.large)
-            if unreadThread {
-              Circle().fill(.green).frame(width: 8, height: 8)
-                .accessibilityHidden(true)
-            }
-            if replyCount > 0 {
-              Text("\(replyCount)").fontWeight(.medium).monospacedDigit()
-            }
-          }
-          .font(.body)
-          .padding(.horizontal, 4).padding(.vertical, 3)
-          .contentShape(.rect)
-        }
-        .buttonStyle(.borderless)
-        .accessibilityValue(
-          [replyCount > 0 ? "\(replyCount) replies" : "", unreadThread ? "unread" : ""]
-            .filter { !$0.isEmpty }.joined(separator: ", ")
-        )
-        .help(unreadThread ? "Thread has unread replies" : "Reply in thread")
-        .accessibilityLabel("Reply in thread")
+      if !post.isSystem, let url = links?.permalink(post) {
+        CopyLinkButton(url: url)
       }
+    }
+    .opacity(hovering ? 1 : 0)
+    .allowsHitTesting(hovering)
+  }
+
+  @ViewBuilder private var replyButton: some View {
+    if !post.isSystem, let openThread {
+      Button {
+        openThread()
+      } label: {
+        HStack(spacing: 5) {
+          Image(systemName: "arrow.turn.up.left").imageScale(.large)
+          if unreadThread {
+            Circle().fill(.green).frame(width: 8, height: 8)
+              .accessibilityHidden(true)
+          }
+          if replyCount > 0 {
+            Text("\(replyCount)").fontWeight(.medium).monospacedDigit()
+          }
+        }
+        .font(.body)
+        .padding(.horizontal, 4).padding(.vertical, 3)
+        .contentShape(.rect)
+      }
+      .buttonStyle(.borderless)
+      .accessibilityValue(
+        [replyCount > 0 ? "\(replyCount) replies" : "", unreadThread ? "unread" : ""]
+          .filter { !$0.isEmpty }.joined(separator: ", ")
+      )
+      .help(unreadThread ? "Thread has unread replies" : "Reply in thread")
+      .accessibilityLabel("Reply in thread")
     }
   }
 

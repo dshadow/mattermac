@@ -8,6 +8,7 @@ struct ThreadWindowView: View {
   let realtime: RealtimeSession?
   let rootID: String?
   @Environment(\.dismissWindow) private var dismissWindow
+  @State private var searchScope: MessageSearchScope?
 
   private var thread: ThreadSession? {
     rootID.flatMap { realtime?.detachedThreads[$0] }
@@ -18,7 +19,17 @@ struct ThreadWindowView: View {
       if let realtime, let thread, thread.rootID != nil {
         ThreadView(realtime: realtime, thread: thread, detached: true)
           .navigationTitle(title(realtime, thread))
+          // ThreadView draws the title in the toolbar; the window menu keeps this name.
+          .toolbar(removing: .title)
           .chatToolbarBackground()
+          .sheet(item: $searchScope) { scope in
+            MessageSearchView(realtime: realtime, initialScope: scope)
+          }
+          .focusedSceneValue(
+            \.threadSearch,
+            threadScope(realtime, thread).map { scope in
+              ThreadSearchAction { searchScope = scope }
+            })
       } else {
         ContentUnavailableView {
           Label("Thread unavailable", systemImage: "bubble.left.and.bubble.right")
@@ -35,6 +46,15 @@ struct ThreadWindowView: View {
       guard let rootID, let realtime else { return }
       Task { await realtime.closeDetachedThread(rootID) }
     }
+  }
+
+  private func threadScope(_ realtime: RealtimeSession, _ thread: ThreadSession)
+    -> MessageSearchScope?
+  {
+    guard let rootID = thread.rootID,
+      let channel = realtime.synchronization.channels.first(where: { $0.id == thread.channelID })
+    else { return nil }
+    return .thread(rootID: rootID, channel: channel)
   }
 
   private func summary(_ thread: ThreadSession) -> String {

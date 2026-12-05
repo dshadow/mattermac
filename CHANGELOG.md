@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-05
+
 ### Added
 
 - The emoji picker has a skin tone selector. Emoji that support skin tones use
@@ -9,6 +11,53 @@
   the official apps.
 - The emoji picker's top section shows your recently used emoji, most used first.
   The list is saved to your Mattermost account and shared with the official apps.
+- The message composer and the edit message sheet have an emoji button. The
+  chosen emoji is inserted at the cursor as a `:name:` shortcode.
+- Messages have a Copy link button next to Add reaction and Reply in thread, and
+  a Copy link item in the context menu. The link matches the web app's permalink.
+  Add reaction and Copy link appear while the pointer is over the message.
+- Message links to your server (`…/team/pl/<id>`) open the message in the app,
+  highlighted in its conversation. A link to a thread reply also opens the
+  thread. In a thread, a link to a message of that thread scrolls to it.
+  Unavailable messages open in the browser. The pointer turns into a
+  hand over links in messages.
+- The Conversation menu has a New Conversation… item (Shift+Command+N).
+- Settings are split into Account, Appearance, Messages, Notifications and
+  Storage tabs.
+- The Account tab lists your teams. You can join open teams, leave a team, and
+  create a team. Team admins can edit a team's name, description, and whether
+  anyone on the server can join.
+
+### Changed
+
+- Command-F searches messages, starting in the open conversation. In a thread
+  window it starts in that thread. The Search in menu also offers all teams or
+  one team. Find Channel moves to Shift-Command-F.
+- Teams and channels share one sidebar, with your account status in the toolbar
+  above it. Hiding the sidebar hides both.
+- The channel filter field appears only after Shift-Command-F. Return opens the
+  first match and Escape closes the filter.
+- The Favorites section is hidden until you add a favorite.
+- The window toolbar shows the conversation name beside up to two lines of the
+  channel header, and the favorite, mute, members and pinned buttons. Click the
+  name for Channel Settings and the header for the full text. Both are also in
+  the toolbar's More (…) menu.
+- Settings lists the domains integration icons may load from, one per row with
+  a remove button. Type a domain and press Add or Return to add it.
+- Thread windows show the thread title beside its conversation name in the
+  window toolbar, with the follow and latest replies buttons on the right.
+
+### Removed
+
+- Search, New Conversation and Reconnect toolbar buttons. Use the Conversation
+  menu and its shortcuts instead. Account status stays in the toolbar.
+
+### Fixed
+
+- With `Group messages by thread` on, replies in threads you do not follow no
+  longer mark the thread, its channel, and its team as unread.
+- Opening a search result or a pinned message no longer fails in channels
+  with active threads.
 
 ## [0.3.0] - 2026-12-03
 

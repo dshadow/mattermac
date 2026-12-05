@@ -31,6 +31,18 @@ public enum TrustedIconDomains {
       .filter { seen.insert($0).inserted }
   }
 
+  /// Stored list text with `raw` appended, or nil when `raw` is not a valid domain.
+  /// An already listed domain leaves the list unchanged.
+  public static func adding(_ raw: String, to text: String) -> String? {
+    guard let domain = normalize(raw) else { return nil }
+    return parse(text + "," + domain).joined(separator: ", ")
+  }
+
+  /// Stored list text without `domain`.
+  public static func removing(_ domain: String, from text: String) -> String {
+    parse(text).filter { $0 != domain }.joined(separator: ", ")
+  }
+
   public static func matches(_ url: URL, domains: [String]) -> Bool {
     guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
       url.port == nil || url.port == 443,

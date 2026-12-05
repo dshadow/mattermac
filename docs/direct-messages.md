@@ -5,7 +5,7 @@ send messages, reply in threads, or edit/delete your messages. These conversatio
 use the same bounded timeline, durable drafts/outbox, revision reconciliation,
 cache retention and confirmed sign-out cleanup as ordinary channels.
 
-Use **New conversation** in the toolbar (Shift-Command-N). Search by username or
+Choose **Conversation → New Conversation** (Shift-Command-N). Search by username or
 name, select one recipient for a DM or two to seven recipients for a group, and
 choose **Open conversation**. Selected recipients remain selected across searches;
 click them again or use Clear recipients to remove them. Server permissions and

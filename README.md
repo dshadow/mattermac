@@ -35,8 +35,8 @@ Mattermac is an independent project, not affiliated with Mattermost, Inc.
 | Send message               | ⌘ Return      |
 | Edit your last message     | ↑ (empty composer) |
 | New conversation           | ⇧ ⌘ N         |
-| Search messages            | ⇧ ⌘ F         |
-| Filter channels            | ⌘ F           |
+| Search messages            | ⌘ F           |
+| Filter channels            | ⇧ ⌘ F         |
 | Focus teams / channels     | ⌥ ⌘ 1 / ⌥ ⌘ 2 |
 | Previous / next conversation | ⌥ ⌘ ↑ / ⌥ ⌘ ↓ |
 | Settings                   | ⌘ ,           |

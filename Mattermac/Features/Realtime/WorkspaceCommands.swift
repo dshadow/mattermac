@@ -7,7 +7,17 @@ struct WorkspaceActions {
   var previousChannel: () -> Void
   var reconnect: () -> Void
   var searchMessages: () -> Void
+  var newConversation: () -> Void
   var searchChannels: () -> Void
+}
+
+/// Opens message search scoped to the focused thread window's thread.
+struct ThreadSearchAction {
+  var searchMessages: () -> Void
+}
+
+private struct ThreadSearchActionKey: FocusedValueKey {
+  typealias Value = ThreadSearchAction
 }
 
 private struct WorkspaceActionsKey: FocusedValueKey {
@@ -18,6 +28,11 @@ extension FocusedValues {
   var workspaceActions: WorkspaceActions? {
     get { self[WorkspaceActionsKey.self] }
     set { self[WorkspaceActionsKey.self] = newValue }
+  }
+
+  var threadSearch: ThreadSearchAction? {
+    get { self[ThreadSearchActionKey.self] }
+    set { self[ThreadSearchActionKey.self] = newValue }
   }
 }
 
@@ -67,6 +82,7 @@ enum AppStorageKey {
 
 struct WorkspaceCommands: Commands {
   @FocusedValue(\.workspaceActions) private var actions
+  @FocusedValue(\.threadSearch) private var threadSearch
   @AppStorage(AppStorageKey.showStatusBar) private var showStatusBar = false
 
   var body: some Commands {
@@ -79,9 +95,19 @@ struct WorkspaceCommands: Commands {
     }
     CommandMenu("Conversation") {
       Group {
+        Button("New Conversation…") { actions?.newConversation() }
+          .keyboardShortcut("n", modifiers: [.command, .shift])
+      }
+      .disabled(actions == nil)
+      Divider()
+      // A focused thread window searches its thread; the main window its open conversation.
+      Button("Search Messages…") {
+        if let threadSearch { threadSearch.searchMessages() } else { actions?.searchMessages() }
+      }
+      .keyboardShortcut("f", modifiers: .command)
+      .disabled(threadSearch == nil && actions == nil)
+      Group {
         Button("Find Channel…") { actions?.searchChannels() }
-          .keyboardShortcut("f", modifiers: .command)
-        Button("Search Messages…") { actions?.searchMessages() }
           .keyboardShortcut("f", modifiers: [.command, .shift])
         Divider()
         Button("Focus Teams") { actions?.focusTeams() }

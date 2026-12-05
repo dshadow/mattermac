@@ -22,7 +22,9 @@ struct WorkspaceView: View {
   /// Each conversation opens with its header collapsed.
   @State private var isHeaderExpanded = false
   @State private var showingSearch = false
+  @State private var searchScope: MessageSearchScope?
   @State private var channelQuery = ""
+  @State private var showingChannelSearch = false
   @FocusState private var focus: WorkspaceFocus?
 
   init(realtime: RealtimeSession, user: MattermostUser?, serverAddress: String) {
@@ -114,259 +116,209 @@ struct WorkspaceView: View {
 
   private var workspace: some View {
     NavigationSplitView(columnVisibility: $columnVisibility) {
-      VStack(spacing: 0) {
-        // A custom list: native selection draws a full-width box that does not fit 40 pt icons.
-        ScrollView {
-          LazyVStack(spacing: 6) {
-            ForEach(realtime.navigation.teams) { team in
-              let title = team.displayName.isEmpty ? team.name : team.displayName
-              let selected = team.id == selectedTeamID
-              VStack(spacing: 4) {
-                Group {
-                  if let data = realtime.teamIcons[team.id], let image = NSImage(data: data) {
-                    Image(nsImage: image).resizable().scaledToFit()
-                      .frame(width: 40, height: 40)
-                      .clipShape(RoundedRectangle(cornerRadius: teamIconRadius, style: .continuous))
-                  } else {
-                    Text(String(title.prefix(2)).uppercased())
-                      .font(.system(size: 14, weight: .semibold))
-                      .foregroundStyle(.secondary)
-                      .frame(width: 40, height: 40)
-                      .background(Color.secondary.opacity(0.15))
-                      .clipShape(RoundedRectangle(cornerRadius: teamIconRadius, style: .continuous))
+      // One sidebar column: team rail and channel list share the toolbar section, so the
+      // detail toolbar starts at the message list edge.
+      HStack(spacing: 0) {
+        VStack(spacing: 0) {
+          // A custom list: native selection draws a full-width box that does not fit 40 pt icons.
+          ScrollView {
+            LazyVStack(spacing: 6) {
+              ForEach(realtime.navigation.teams) { team in
+                let title = team.displayName.isEmpty ? team.name : team.displayName
+                let selected = team.id == selectedTeamID
+                VStack(spacing: 4) {
+                  Group {
+                    if let data = realtime.teamIcons[team.id], let image = NSImage(data: data) {
+                      Image(nsImage: image).resizable().scaledToFit()
+                        .frame(width: 40, height: 40)
+                        .clipShape(
+                          RoundedRectangle(cornerRadius: teamIconRadius, style: .continuous))
+                    } else {
+                      Text(String(title.prefix(2)).uppercased())
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 40, height: 40)
+                        .background(Color.secondary.opacity(0.15))
+                        .clipShape(
+                          RoundedRectangle(cornerRadius: teamIconRadius, style: .continuous))
+                    }
+                  }
+                  .padding(3)
+                  .background {
+                    if selected {
+                      RoundedRectangle(cornerRadius: teamIconRadius + 3, style: .continuous)
+                        .strokeBorder(Color.accentColor, lineWidth: 2)
+                    }
+                  }
+                  .overlay(alignment: .topTrailing) {
+                    if teamHasUnread(team.id) {
+                      Image(systemName: "circle.fill")
+                        .font(.system(size: 8))
+                        .foregroundStyle(Color.green)
+                        // Rasterize the badge so sidebar vibrancy cannot blend it with the icon.
+                        .drawingGroup()
+                        .offset(x: 1, y: -1)
+                    }
+                  }
+                  if showTeamLabels {
+                    Text(title)
+                      .font(.caption)
+                      .foregroundStyle(selected ? .primary : .secondary)
+                      .lineLimit(1)
+                      .frame(maxWidth: 60)
                   }
                 }
-                .padding(3)
-                .background {
+                .frame(maxWidth: .infinity, alignment: .center)
+                // Marker on the column's leading edge, as in chat apps' folder rails.
+                .overlay(alignment: .leading) {
                   if selected {
-                    RoundedRectangle(cornerRadius: teamIconRadius + 3, style: .continuous)
-                      .strokeBorder(Color.accentColor, lineWidth: 2)
+                    UnevenRoundedRectangle(bottomTrailingRadius: 2, topTrailingRadius: 2)
+                      .fill(Color.accentColor).frame(width: 3, height: 28)
                   }
                 }
-                .overlay(alignment: .topTrailing) {
-                  if teamHasUnread(team.id) {
-                    Image(systemName: "circle.fill")
-                      .font(.system(size: 8))
-                      .foregroundStyle(Color.green)
-                      // Rasterize the badge so sidebar vibrancy cannot blend it with the icon.
-                      .drawingGroup()
-                      .offset(x: 1, y: -1)
-                  }
-                }
-                if showTeamLabels {
-                  Text(title)
-                    .font(.caption)
-                    .foregroundStyle(selected ? .primary : .secondary)
-                    .lineLimit(1)
-                    .frame(maxWidth: 60)
-                }
-              }
-              .frame(maxWidth: .infinity, alignment: .center)
-              // Marker on the column's leading edge, as in chat apps' folder rails.
-              .overlay(alignment: .leading) {
-                if selected {
-                  UnevenRoundedRectangle(bottomTrailingRadius: 2, topTrailingRadius: 2)
-                    .fill(Color.accentColor).frame(width: 3, height: 28)
-                }
-              }
-              .contentShape(Rectangle())
-              .onTapGesture { selectTeam(team.id) }
-              .help(title)
-              .accessibilityElement(children: .ignore)
-              .accessibilityLabel(title)
-              .accessibilityValue(
-                teamHasUnread(team.id) ? "Unread channels" : ""
-              )
-              .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-              .accessibilityAction { selectTeam(team.id) }
-              .id(team.id)
-              .task { await realtime.loadTeamIcon(team.id) }
-            }
-          }
-          .padding(.vertical, 6)
-        }
-        .scrollIndicators(.never)
-        .focusable()
-        .focusEffectDisabled()
-        .focused($focus, equals: .teams)
-        .onMoveCommand { direction in moveTeamSelection(direction) }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Teams")
-        .overlay {
-          if realtime.navigation.teams.isEmpty {
-            if realtime.state == .connecting || realtime.state == .synchronizing {
-              ProgressView("Loading teams…")
-            } else {
-              Text("No teams available").foregroundStyle(.secondary).padding()
-            }
-          }
-        }
-      }
-      .chatBackground(.sidebar)
-      .navigationSplitViewColumnWidth(65)
-    } content: {
-      VStack(spacing: 0) {
-        TextField("Find channel or conversation", text: $channelQuery)
-          .textFieldStyle(.roundedBorder)
-          .focused($focus, equals: .channelSearch)
-          .accessibilityLabel("Find channel or conversation")
-          .onSubmit {
-            if let channel = filteredChannels.first {
-              realtime.selectChannel(channel.id)
-              focus = .channels
-            }
-          }
-          .onExitCommand {
-            channelQuery = ""
-            focus = .channels
-          }
-          .padding(8)
-        List(
-          selection: Binding(
-            get: { selectedChannel?.id },
-            set: { if let id = $0 { realtime.selectChannel(id) } })
-        ) {
-          ForEach(ChannelGroup.allCases, id: \.self) { group in
-            let favorites = favoriteChannelIDs
-            let items = filteredChannels.filter { group.contains($0, favoriteIDs: favorites) }
-            Section(group.rawValue) {
-              ForEach(items) { channel in
-                let peer = peerID(for: channel)
-                ChannelSidebarRow(
-                  realtime: realtime,
-                  channel: channel,
-                  title: title(for: channel),
-                  badge: badge(for: channel.id),
-                  presence: presence(for: channel),
-                  peerID: peer,
-                  customStatus: customStatus(for: peer)
+                .contentShape(Rectangle())
+                .onTapGesture { selectTeam(team.id) }
+                .help(title)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(title)
+                .accessibilityValue(
+                  teamHasUnread(team.id) ? "Unread channels" : ""
                 )
-                .equatable()
-                .tag(channel.id)
-                .contextMenu {
-                  Button(
-                    favorites.contains(channel.id) ? "Remove from Favorites" : "Add to Favorites",
-                    systemImage: favorites.contains(channel.id) ? "star.slash" : "star"
-                  ) {
-                    toggleFavorite(channel.id)
-                  }
-                  Divider()
-                  if channel.type == "D" || channel.type == "G" {
-                    Button("Close conversation", systemImage: "xmark") {
-                      Task { await realtime.dismissChannel(channel.id) }
+                .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+                .accessibilityAction { selectTeam(team.id) }
+                .id(team.id)
+                .task { await realtime.loadTeamIcon(team.id) }
+              }
+            }
+            .padding(.vertical, 6)
+          }
+          .scrollIndicators(.never)
+          .focusable()
+          .focusEffectDisabled()
+          .focused($focus, equals: .teams)
+          .onMoveCommand { direction in moveTeamSelection(direction) }
+          .accessibilityElement(children: .contain)
+          .accessibilityLabel("Teams")
+          .overlay {
+            if realtime.navigation.teams.isEmpty {
+              if realtime.state == .connecting || realtime.state == .synchronizing {
+                ProgressView("Loading teams…")
+              } else {
+                Text("No teams available").foregroundStyle(.secondary).padding()
+              }
+            }
+          }
+        }
+        .frame(width: 65)
+        Divider()
+        VStack(spacing: 0) {
+          // Hidden until Find Channel (Shift-Command-F); closes once it is done or abandoned.
+          if showingChannelSearch {
+            TextField("Find channel or conversation", text: $channelQuery)
+              .textFieldStyle(.roundedBorder)
+              .focused($focus, equals: .channelSearch)
+              .accessibilityLabel("Find channel or conversation")
+              .onAppear { focus = .channelSearch }
+              .onSubmit {
+                if let channel = filteredChannels.first {
+                  realtime.selectChannel(channel.id)
+                  closeChannelSearch()
+                }
+              }
+              .onExitCommand { closeChannelSearch() }
+              .padding(8)
+          }
+          List(
+            selection: Binding(
+              get: { selectedChannel?.id },
+              set: { if let id = $0 { realtime.selectChannel(id) } })
+          ) {
+            ForEach(ChannelGroup.allCases, id: \.self) { group in
+              let favorites = favoriteChannelIDs
+              let items = filteredChannels.filter { group.contains($0, favoriteIDs: favorites) }
+              // An empty Favorites header only takes space until something is starred.
+              if group != .favorites || !items.isEmpty {
+                Section(group.rawValue) {
+                  ForEach(items) { channel in
+                    let peer = peerID(for: channel)
+                    ChannelSidebarRow(
+                      realtime: realtime,
+                      channel: channel,
+                      title: title(for: channel),
+                      badge: badge(for: channel.id),
+                      presence: presence(for: channel),
+                      peerID: peer,
+                      customStatus: customStatus(for: peer)
+                    )
+                    .equatable()
+                    .tag(channel.id)
+                    .contextMenu {
+                      let isFavorite = favorites.contains(channel.id)
+                      Button(
+                        isFavorite ? "Remove from Favorites" : "Add to Favorites",
+                        systemImage: isFavorite ? "star.slash" : "star"
+                      ) {
+                        toggleFavorite(channel.id)
+                      }
+                      Divider()
+                      if channel.type == "D" || channel.type == "G" {
+                        Button("Close conversation", systemImage: "xmark") {
+                          Task { await realtime.dismissChannel(channel.id) }
+                        }
+                        .disabled(
+                          realtime.state != .connected
+                            || realtime.pendingChannelActions.contains(channel.id))
+                      } else {
+                        Button("Leave channel", systemImage: "rectangle.portrait.and.arrow.right") {
+                          Task { await realtime.dismissChannel(channel.id) }
+                        }
+                        .disabled(
+                          realtime.state != .connected
+                            || realtime.pendingChannelActions.contains(channel.id))
+                      }
                     }
-                    .disabled(
-                      realtime.state != .connected
-                        || realtime.pendingChannelActions.contains(channel.id))
-                  } else {
-                    Button("Leave channel", systemImage: "rectangle.portrait.and.arrow.right") {
-                      Task { await realtime.dismissChannel(channel.id) }
-                    }
-                    .disabled(
-                      realtime.state != .connected
-                        || realtime.pendingChannelActions.contains(channel.id))
                   }
                 }
               }
             }
           }
-        }
-        .listStyle(.sidebar)
-        .scrollContentBackground(.hidden)
-        .focused($focus, equals: .channels)
-        .accessibilityLabel("Channels and conversations")
-        .overlay {
-          if filteredChannels.isEmpty {
-            if !channelQuery.isEmpty {
-              ContentUnavailableView.search(text: channelQuery)
-            } else {
-              if realtime.state == .connecting || realtime.state == .synchronizing {
-                ProgressView("Loading channels…")
+          .listStyle(.sidebar)
+          .scrollContentBackground(.hidden)
+          .focused($focus, equals: .channels)
+          .accessibilityLabel("Channels and conversations")
+          .overlay {
+            if filteredChannels.isEmpty {
+              if !channelQuery.isEmpty {
+                ContentUnavailableView.search(text: channelQuery)
               } else {
-                ContentUnavailableView(
-                  "No channels", systemImage: "number",
-                  description: Text("Choose a team or join a channel on your Mattermost server."))
+                if realtime.state == .connecting || realtime.state == .synchronizing {
+                  ProgressView("Loading channels…")
+                } else {
+                  ContentUnavailableView(
+                    "No channels", systemImage: "number",
+                    description: Text("Choose a team or join a channel on your Mattermost server."))
+                }
               }
             }
           }
         }
       }
       .chatBackground(.sidebar)
-      .navigationSplitViewColumnWidth(min: 180, ideal: 240, max: 360)
+      // Default placement keeps the status in the sidebar's own toolbar section, as in Notes.
+      .toolbar {
+        ToolbarItem {
+          AccountStatusView(realtime: realtime, user: user)
+        }
+      }
+      .navigationSplitViewColumnWidth(min: 245, ideal: 305, max: 425)
     } detail: {
       Group {
         if let selectedChannel {
           VStack(spacing: 0) {
-            HStack(spacing: 8) {
-              let isFavorite = favoriteChannelIDs.contains(selectedChannel.id)
-              Button {
-                toggleFavorite(selectedChannel.id)
-              } label: {
-                Image(systemName: isFavorite ? "star.fill" : "star")
-                  .foregroundStyle(isFavorite ? Color.yellow : Color.secondary)
-                  .font(.title3)
-              }
-              .buttonStyle(.plain)
-              .help(isFavorite ? "Remove from Favorites" : "Add to Favorites")
-              .accessibilityLabel(isFavorite ? "Remove from Favorites" : "Add to Favorites")
-              // Direct and group conversations have no editable name, header, or privacy.
-              if selectedChannel.type == "O" || selectedChannel.type == "P" {
-                Button {
-                  settingsChannel = selectedChannel
-                } label: {
-                  Text(title(for: selectedChannel))
-                    .font(.title2).lineLimit(1)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Channel Settings")
-                .accessibilityHint("Opens channel settings")
-                .layoutPriority(1)
-              } else {
-                Text(title(for: selectedChannel))
-                  .font(.title2).lineLimit(1)
-                  .layoutPriority(1)
-              }
-              let isMuted = realtime.navigation.badges[selectedChannel.id]?.muted == true
-              Button {
-                Task { await realtime.setChannelMuted(!isMuted, channelID: selectedChannel.id) }
-              } label: {
-                Image(systemName: isMuted ? "bell.slash" : "bell")
-                  .foregroundStyle(.secondary)
-                  .font(.title3)
-              }
-              .buttonStyle(.plain)
-              .disabled(
-                realtime.state != .connected
-                  || realtime.pendingChannelActions.contains(selectedChannel.id)
-              )
-              .help(isMuted ? "Unmute Channel" : "Mute Channel")
-              .accessibilityLabel(isMuted ? "Unmute Channel" : "Mute Channel")
-              // Direct and group conversations have a fixed membership.
-              if selectedChannel.type != "D" && selectedChannel.type != "G" {
-                Button {
-                  membersChannel = selectedChannel
-                } label: {
-                  Image(systemName: "person.2")
-                    .foregroundStyle(.secondary)
-                    .font(.title3)
-                }
-                .buttonStyle(.plain)
-                .disabled(realtime.state != .connected)
-                .help("Channel Members")
-                .accessibilityLabel("Channel Members")
-              }
-              PinnedMessagesButton(realtime: realtime, channelID: selectedChannel.id)
-              ChannelHeaderLine(
-                header: selectedChannel.header ?? "", isExpanded: $isHeaderExpanded)
-              Spacer(minLength: 0)
-            }
-            .padding()
             if isHeaderExpanded, let header = selectedChannel.header {
-              ChannelHeaderBlock(header: header)
-                .padding([.horizontal, .bottom])
+              ChannelHeaderBlock(header: header).padding()
+              Divider()
             }
-            Divider()
             RealtimeView(realtime: realtime).padding()
           }
         } else {
@@ -377,12 +329,13 @@ struct WorkspaceView: View {
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       .chatBackground()
-      // Scoped to the detail column so items align with the message list, not the window.
-      .toolbar { workspaceToolbar }
+      // The window menu keeps this name; the toolbar shows a clickable title view instead.
+      .navigationTitle(selectedChannel.map { title(for: $0) } ?? "Mattermac")
+      .toolbar(removing: .title)
+      .toolbar {
+        if let selectedChannel { channelToolbar(selectedChannel) }
+      }
     }
-    .navigationTitle("Mattermac")
-    // The window title would sit between the account controls and the actions.
-    .toolbar(removing: .title)
     .chatToolbarBackground()
     .sheet(item: $settingsChannel) { channel in
       ChannelSettingsView(session: realtime.channelSettings, channel: channel)
@@ -395,7 +348,9 @@ struct WorkspaceView: View {
     .sheet(isPresented: $showingNewConversation) {
       NewConversationView(session: realtime.directMessages)
     }
-    .sheet(isPresented: $showingSearch) { MessageSearchView(realtime: realtime) }
+    .sheet(isPresented: $showingSearch) {
+      MessageSearchView(realtime: realtime, initialScope: searchScope)
+    }
     .focusedSceneValue(
       \.workspaceActions,
       WorkspaceActions(
@@ -408,9 +363,15 @@ struct WorkspaceView: View {
           focus = .channels
         },
         nextChannel: { moveChannel(by: 1) }, previousChannel: { moveChannel(by: -1) },
-        reconnect: { realtime.retry() }, searchMessages: { showingSearch = true },
+        reconnect: { realtime.retry() },
+        searchMessages: {
+          searchScope = selectedChannel.map(MessageSearchScope.channel)
+          showingSearch = true
+        },
+        newConversation: { showingNewConversation = true },
         searchChannels: {
           columnVisibility = .all
+          showingChannelSearch = true
           focus = .channelSearch
         })
     )
@@ -420,6 +381,10 @@ struct WorkspaceView: View {
       isHeaderExpanded = false
     }
     .onChange(of: realtime.navigation.teams) { _, _ in alignTeam() }
+    .onChange(of: focus) { _, focus in
+      // Leaving an empty filter closes it; a typed filter stays so results can be clicked.
+      if focus != .channelSearch, channelQuery.isEmpty { showingChannelSearch = false }
+    }
     .onChange(of: selectedTeamID, initial: true) { _, id in realtime.preferredTeamID = id }
     .onChange(of: groupMessagesByThread, initial: true) { _, enabled in
       realtime.setGroupsByThread(enabled)
@@ -429,22 +394,102 @@ struct WorkspaceView: View {
     }
   }
 
-  /// Account and status on the leading edge; workspace actions on the trailing edge.
-  @ToolbarContentBuilder private var workspaceToolbar: some ToolbarContent {
+  /// Title and header lead the detail column's toolbar section; actions trail it.
+  @ToolbarContentBuilder
+  private func channelToolbar(_ selectedChannel: MattermostChannel) -> some ToolbarContent {
+    // The sidebar status uses the default placement, which leaves this slot to the title.
     ToolbarItem(placement: .navigation) {
-      AccountStatusView(realtime: realtime, user: user)
+      channelTitle(selectedChannel)
     }
-    ToolbarItemGroup(placement: .primaryAction) {
-      Button("Search messages", systemImage: "magnifyingglass") { showingSearch = true }
-        .help("Search messages (Shift+Command+F)")
-      Button("New conversation", systemImage: "square.and.pencil") {
-        showingNewConversation = true
+    .sharedBackgroundVisibility(.hidden)
+    // Pushes the actions to the trailing edge, away from the header.
+    ToolbarSpacer(.flexible)
+    ToolbarItemGroup {
+      let isFavorite = favoriteChannelIDs.contains(selectedChannel.id)
+      Button(
+        isFavorite ? "Remove from Favorites" : "Add to Favorites",
+        systemImage: isFavorite ? "star.fill" : "star"
+      ) {
+        toggleFavorite(selectedChannel.id)
       }
-      .keyboardShortcut("n", modifiers: [.command, .shift])
-      .help("New conversation (Shift+Command+N)")
-      Button("Reconnect", systemImage: "arrow.clockwise") { realtime.retry() }
-        .help("Reconnect to server (Option+Command+R)")
+      .foregroundStyle(isFavorite ? Color.yellow : Color.secondary)
+      .help(isFavorite ? "Remove from Favorites" : "Add to Favorites")
+      let isMuted = realtime.navigation.badges[selectedChannel.id]?.muted == true
+      Button(
+        isMuted ? "Unmute Channel" : "Mute Channel",
+        systemImage: isMuted ? "bell.slash" : "bell"
+      ) {
+        Task { await realtime.setChannelMuted(!isMuted, channelID: selectedChannel.id) }
+      }
+      .disabled(
+        realtime.state != .connected
+          || realtime.pendingChannelActions.contains(selectedChannel.id)
+      )
+      .help(isMuted ? "Unmute Channel" : "Mute Channel")
+      // Direct and group conversations have a fixed membership.
+      if selectedChannel.type != "D" && selectedChannel.type != "G" {
+        Button("Channel Members", systemImage: "person.2") {
+          membersChannel = selectedChannel
+        }
+        .disabled(realtime.state != .connected)
+        .help("Channel Members")
+      }
+      PinnedMessagesButton(realtime: realtime, channelID: selectedChannel.id)
     }
+    ToolbarItem {
+      Menu("More", systemImage: "ellipsis") {
+        // Direct and group conversations have no editable name, header, or privacy.
+        if selectedChannel.type == "O" || selectedChannel.type == "P" {
+          Button("Channel Settings…") { settingsChannel = selectedChannel }
+        }
+        if !ChannelHeader.full(selectedChannel.header ?? "").isEmpty {
+          Button(isHeaderExpanded ? "Hide Channel Header" : "Show Channel Header") {
+            isHeaderExpanded.toggle()
+          }
+        }
+      }
+      .menuIndicator(.hidden)
+      .help("More")
+    }
+  }
+
+  /// Channel name, which opens Channel Settings, beside up to two lines of the header.
+  private func channelTitle(_ selectedChannel: MattermostChannel) -> some View {
+    let header = ChannelHeader.line(selectedChannel.header ?? "")
+    return HStack(spacing: 10) {
+      // Direct and group conversations have no editable name, header, or privacy.
+      if selectedChannel.type == "O" || selectedChannel.type == "P" {
+        Button {
+          settingsChannel = selectedChannel
+        } label: {
+          Text(title(for: selectedChannel)).font(.headline).lineLimit(1)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Channel Settings")
+        .accessibilityHint("Opens channel settings")
+      } else {
+        Text(title(for: selectedChannel)).font(.headline).lineLimit(1)
+      }
+      if !header.isEmpty {
+        Divider().frame(height: 24)
+        Button {
+          isHeaderExpanded.toggle()
+        } label: {
+          Text(MessageInline.parse(header))
+            .font(.callout).foregroundStyle(.secondary)
+            .lineLimit(2).truncationMode(.tail)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(isHeaderExpanded ? "Hide Channel Header" : "Show Channel Header")
+        .accessibilityLabel("Channel header: \(header)")
+      }
+    }
+    // Toolbar items take their ideal width; the full header text would push the item out.
+    .frame(minWidth: 120, idealWidth: 460, maxWidth: 520, alignment: .leading)
   }
 
   private func alignTeam() {
@@ -475,6 +520,12 @@ struct WorkspaceView: View {
     if userID == user?.id { return realtime.status.visibleCustomStatus }
     let profile = realtime.authors[userID] ?? realtime.navigation.users[userID]
     return profile?.visibleCustomStatus()
+  }
+
+  private func closeChannelSearch() {
+    channelQuery = ""
+    showingChannelSearch = false
+    focus = .channels
   }
 
   private func selectTeam(_ id: String?) {

@@ -6,7 +6,9 @@ struct MessageSearchView: View {
   @Environment(\.dismiss) private var dismiss
   @State private var terms = ""
   @State private var matchAny = false
-  @State private var teamID: String?
+  /// Channel or thread the search opened from; offered first in the scope picker.
+  var initialScope: MessageSearchScope?
+  @State private var scope = MessageSearchScope.everywhere(teamID: nil)
   @FocusState private var fieldFocused: Bool
   private var search: MessageSearchSession { realtime.search }
 
@@ -18,7 +20,7 @@ struct MessageSearchView: View {
         Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
       }
       HStack {
-        TextField("Search across all teams and conversations", text: $terms)
+        TextField(placeholder, text: $terms)
           .textFieldStyle(.roundedBorder).focused($fieldFocused)
           .onSubmit { submit() }
           .accessibilityLabel("Search messages")
@@ -26,10 +28,13 @@ struct MessageSearchView: View {
           .disabled(terms.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
       }
       HStack {
-        Picker("Search in", selection: $teamID) {
-          Text("All teams").tag(String?.none)
+        Picker("Search in", selection: $scope) {
+          if let initialScope, let label = scopeLabel(initialScope) {
+            Text(label).tag(initialScope)
+          }
+          Text("All teams").tag(MessageSearchScope.everywhere(teamID: nil))
           ForEach(realtime.navigation.teams) { team in
-            Text(team.displayName).tag(Optional(team.id))
+            Text(team.displayName).tag(MessageSearchScope.everywhere(teamID: team.id))
           }
         }
         Toggle("Match any term", isOn: $matchAny)
@@ -40,7 +45,7 @@ struct MessageSearchView: View {
       .font(.caption).foregroundStyle(.secondary)
       Text("Search availability and pagination depend on your server’s search backend.")
         .font(.caption).foregroundStyle(.secondary)
-      if teamID == nil {
+      if scope == .everywhere(teamID: nil) {
         Text("Choose a team when using in:channel-name filters.")
           .font(.caption).foregroundStyle(.secondary)
       }
@@ -84,15 +89,35 @@ struct MessageSearchView: View {
       }
     }
     .padding().frame(minWidth: 580, idealWidth: 680, minHeight: 440, idealHeight: 560)
-    .onAppear { fieldFocused = true }
+    .onAppear {
+      if let initialScope { scope = initialScope }
+      fieldFocused = true
+    }
     .onDisappear { search.clearSearch() }
   }
 
   private func submit() {
     let query = terms
     let any = matchAny
-    let team = teamID
-    Task { await search.search(query, teamID: team, isOrSearch: any) }
+    let scope = scope
+    Task { await search.search(query, scope: scope, isOrSearch: any) }
+  }
+
+  private var placeholder: String {
+    switch scope {
+    case .everywhere(nil): "Search across all teams and conversations"
+    case .everywhere: "Search this team"
+    case .channel(let channel): "Search in \(channelTitle(channel.id))"
+    case .thread: "Search this thread"
+    }
+  }
+
+  private func scopeLabel(_ scope: MessageSearchScope) -> String? {
+    switch scope {
+    case .everywhere: nil
+    case .channel: "This conversation"
+    case .thread: "This thread"
+    }
   }
 
   private func channelTitle(_ id: String) -> String {

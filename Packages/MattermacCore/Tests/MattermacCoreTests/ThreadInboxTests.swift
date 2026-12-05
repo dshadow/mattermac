@@ -91,6 +91,7 @@ private func threadList(_ entries: [(MattermostPost, Int64, Int64)]) throws -> D
   let root = inboxPost("root", time: 1)
   let transport = InboxTransport(["/subpath/api/v4/posts/root": (200, try json(root))])
   let inbox = try inboxFixture(transport)
+  inbox.setFollowing("root", following: true)
   inbox.observe(inboxPost("r1", root: "root", time: 5), deleted: false, live: true, reading: false)
   inbox.observe(inboxPost("r2", root: "root", time: 7), deleted: false, live: true, reading: false)
   #expect(inbox.threads["root"]?.unreadReplies == 2)
@@ -108,6 +109,7 @@ private func threadList(_ entries: [(MattermostPost, Int64, Int64)]) throws -> D
   let root = inboxPost("root", time: 1)
   let transport = InboxTransport(["/subpath/api/v4/posts/root": (200, try json(root))])
   let inbox = try inboxFixture(transport)
+  inbox.setFollowing("root", following: true)
   let quiet = NavigationBadge(unread: false, mentions: 0)
   #expect(inbox.badge(quiet, channelID: "channel") == quiet)
 
@@ -178,6 +180,7 @@ private func threadList(_ entries: [(MattermostPost, Int64, Int64)]) throws -> D
   let root = inboxPost("root", time: 1)
   let transport = InboxTransport(["/subpath/api/v4/posts/root": (200, try json(root))])
   let inbox = try inboxFixture(transport)
+  inbox.setFollowing("root", following: true)
   inbox.observe(inboxPost("r1", root: "root", time: 5), deleted: false, live: true, reading: false)
   inbox.refresh(teamIDs: ["team"])
   try await settle {
@@ -237,8 +240,19 @@ private func threadList(_ entries: [(MattermostPost, Int64, Int64)]) throws -> D
   #expect(view?["collapsed_threads_supported"] as? Bool == true)
 }
 
+@Test @MainActor func liveRepliesToThreadsNeverFollowedStayRead() throws {
+  let inbox = try inboxFixture(InboxTransport())
+  inbox.observe(inboxPost("r1", root: "root", time: 5), deleted: false, live: true, reading: false)
+  inbox.observe(inboxPost("r2", root: "root", time: 6), deleted: false, live: true, reading: false)
+  #expect(inbox.threads.isEmpty)
+  #expect(
+    inbox.badge(NavigationBadge(unread: false, mentions: 0), channelID: "channel")?.unread
+      == false)
+}
+
 @Test @MainActor func unfollowedThreadsDropAndIgnoreLiveRepliesUntilFollowedAgain() throws {
   let inbox = try inboxFixture(InboxTransport())
+  inbox.setFollowing("root", following: true)
   inbox.observe(inboxPost("r1", root: "root", time: 5), deleted: false, live: true, reading: false)
   #expect(inbox.threads["root"] != nil)
 

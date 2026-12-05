@@ -125,6 +125,43 @@ private actor SearchHTTP: HTTPTransport {
   #expect(requests.allSatisfy { $0.url?.path == "/subpath/api/v4/teams/team/posts/search" })
 }
 
+private let scopedChannel = MattermostChannel(
+  id: "channel", teamID: "team", name: "test", displayName: "Test", type: "O")
+
+@Test @MainActor func channelSearchAddsChannelFilterAndTeamRoute() async throws {
+  let http = SearchHTTP()
+  let f = try SearchFixture(http)
+  await f.session.search("synthetic", scope: .channel(scopedChannel))
+  await f.session.nextPage()
+  #expect(f.session.results.count == 50 && f.session.scope == .channel(scopedChannel))
+  let requests = await http.requests
+  #expect(requests.allSatisfy { $0.url?.path == "/subpath/api/v4/teams/team/posts/search" })
+  let body = try JSONSerialization.jsonObject(with: requests[0].httpBody!) as! [String: Any]
+  #expect(body["terms"] as? String == "synthetic in:test")
+}
+
+@Test @MainActor func threadSearchKeepsOnlyThreadPosts() async throws {
+  let f = try SearchFixture(SearchHTTP())
+  await f.session.search("synthetic", scope: .thread(rootID: "page0-3", channel: scopedChannel))
+  #expect(f.session.results.map(\.id) == ["page0-3"])
+  f.session.clearSearch()
+  #expect(f.session.scope == .everywhere(teamID: nil))
+}
+
+@Test func searchScopeFiltersByChannelAndThread() {
+  let other = MattermostChannel(id: "dm", teamID: "", name: "a__b", displayName: "", type: "D")
+  let reply = MattermostPost(
+    id: "reply", userID: "peer", channelID: "dm", rootID: "root", message: "", createAt: 1,
+    updateAt: 1, deleteAt: 0, hasReactions: false)
+  #expect(MessageSearchScope.channel(other).teamID == nil)
+  #expect(MessageSearchScope.channel(other).terms(for: "hi") == "hi in:a__b")
+  #expect(MessageSearchScope.everywhere(teamID: "t").terms(for: "hi") == "hi")
+  #expect(MessageSearchScope.channel(other).contains(reply))
+  #expect(!MessageSearchScope.channel(scopedChannel).contains(reply))
+  #expect(MessageSearchScope.thread(rootID: "root", channel: other).contains(reply))
+  #expect(!MessageSearchScope.thread(rootID: "elsewhere", channel: other).contains(reply))
+}
+
 @Test @MainActor func searchOpenRevalidatesPostAndLoadsBoundedContext() async throws {
   let http = SearchHTTP()
   let f = try SearchFixture(http)
@@ -137,6 +174,7 @@ private actor SearchHTTP: HTTPTransport {
   #expect(requests.count == 4)
   #expect(requests[0].url?.path == "/subpath/api/v4/posts/target")
   #expect(requests[2].url?.query?.contains("per_page=25") == true)
+  #expect(requests[2].url?.query?.contains("skipFetchThreads=true") == true)
   #expect(requests[3].url?.query?.contains("after=target") == true)
   let edited = searchPost("target", rootID: "root", message: "Edited", updateAt: 2)
   f.session.observe(edited, deleted: false)

@@ -30,6 +30,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
   public let directMessages = DirectMessageSession()
   public let channelMembers = ChannelMembersSession()
   public let channelSettings = ChannelSettingsSession()
+  public let teamSettings = TeamSettingsSession()
   public let messageEmoji = MessageEmojiStore()
   public let emojiPreferences = EmojiPreferences()
   public let reactions = ReactionSession()
@@ -255,6 +256,18 @@ private enum MembershipInvalidation: Error { case refreshRequired }
           self.stop()
           callback?()
         })
+      teamSettings.start(
+        client: client, credential: credential,
+        refresh: { [weak self] in
+          guard let self, self.credential == credential else { return }
+          self.scheduleNavigationRefresh(current: self.runID)
+        },
+        expire: { [weak self] in
+          guard let self else { return }
+          let callback = self.unauthorized
+          self.stop()
+          callback?()
+        })
       composition.commandTeam = { [weak self] in self?.commandTeam(for: $0) }
       composition.start(
         client: client, credential: credential,
@@ -333,6 +346,23 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     threadInbox.setFollowing(rootID, following: following)
   }
 
+  /// Shareable server link to a post, matching the Mattermost web app's permalink.
+  public func permalink(for post: MattermostPost) -> URL? {
+    guard let address = credential?.serverAddress, let server = URL(string: address),
+      let teamID = commandTeam(for: post.channelID),
+      let team = navigation.teams.first(where: { $0.id == teamID })
+    else { return nil }
+    return MessagePermalink.url(server: server, teamName: team.name, postID: post.id)
+  }
+
+  /// Post ID when `url` is a permalink on this session's server.
+  public func permalinkPostID(_ url: URL) -> String? {
+    guard let address = credential?.serverAddress, let server = URL(string: address) else {
+      return nil
+    }
+    return MessagePermalink.postID(in: url, server: server)
+  }
+
   /// Channel team first; direct and group messages use the selected or first team.
   func commandTeam(for channelID: String) -> String? {
     if let team = synchronization.channels.first(where: { $0.id == channelID })?.teamID,
@@ -387,6 +417,7 @@ private enum MembershipInvalidation: Error { case refreshRequired }
     directMessages.stop()
     channelMembers.stop()
     channelSettings.stop()
+    teamSettings.stop()
     composition.stop()
     thread.stop()
     for session in detachedThreads.values { session.stop() }

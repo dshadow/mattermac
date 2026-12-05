@@ -49,8 +49,10 @@ public struct UnreadThread: Sendable, Equatable {
   private var epoch = UUID()
   private var refreshTask: Task<Void, Never>?
   private var loadingRoots: Set<String> = []
-  /// Threads unfollowed this session; live replies to them add no local hints.
-  private var unfollowed: Set<String> = []
+  /// Threads known followed this session. The server tracks unread replies only for followed
+  /// threads, so live replies to any other thread add no local hints; threads followed before
+  /// the session arrive through refresh and `thread_updated`.
+  private var followed: Set<String> = []
   private var now: @Sendable () -> Date = { Date() }
 
   public init() {}
@@ -75,7 +77,7 @@ public struct UnreadThread: Sendable, Equatable {
     refreshTask?.cancel()
     refreshTask = nil
     loadingRoots = []
-    unfollowed = []
+    followed = []
     threads = [:]
     client = nil
     token = nil
@@ -94,7 +96,7 @@ public struct UnreadThread: Sendable, Equatable {
       refreshTask?.cancel()
       refreshTask = nil
       loadingRoots = []
-      unfollowed = []
+      followed = []
       threads = [:]
     }
   }
@@ -178,14 +180,16 @@ public struct UnreadThread: Sendable, Equatable {
     // A new reply also follows it again.
     if post.userID == userID {
       threads[post.rootID] = nil
-      if (post.editAt ?? 0) == 0 { unfollowed.remove(post.rootID) }
+      if (post.editAt ?? 0) == 0 { follow(post.rootID) }
       return
     }
-    guard live, !post.isSystem, !unfollowed.contains(post.rootID) else { return }
+    guard live, !post.isSystem else { return }
     if reading {
       markRead(post.rootID, channelID: post.channelID, at: post.createAt)
       return
     }
+    // Server unread entries exist only for followed threads.
+    guard followed.contains(post.rootID) || threads[post.rootID] != nil else { return }
     var thread =
       threads[post.rootID]
       ?? UnreadThread(
@@ -202,14 +206,18 @@ public struct UnreadThread: Sendable, Equatable {
   func setFollowing(_ rootID: String, following: Bool) {
     guard isEnabled, !rootID.isEmpty else { return }
     if following {
-      unfollowed.remove(rootID)
+      follow(rootID)
     } else {
       threads[rootID] = nil
-      if unfollowed.count >= Self.maximumCount, let any = unfollowed.first {
-        unfollowed.remove(any)
-      }
-      unfollowed.insert(rootID)
+      followed.remove(rootID)
     }
+  }
+
+  private func follow(_ rootID: String) {
+    if !followed.contains(rootID), followed.count >= Self.maximumCount, let any = followed.first {
+      followed.remove(any)
+    }
+    followed.insert(rootID)
   }
 
   /// Supplies a root already loaded elsewhere, saving a request.
@@ -262,7 +270,7 @@ public struct UnreadThread: Sendable, Equatable {
         return
       }
       // The server sends unread thread updates only for followed threads.
-      unfollowed.remove(thread.id)
+      follow(thread.id)
       let root = thread.post.flatMap { $0.deleteAt == 0 ? $0 : nil } ?? threads[thread.id]?.root
       guard let channelID = root?.channelID ?? threads[thread.id]?.channelID else { return }
       threads[thread.id] = UnreadThread(

@@ -14,7 +14,7 @@ import Observation
   public private(set) var focusedPostID: String?
   public private(set) var contextChannelID: String?
   private var isOrSearch = false
-  private var teamID: String?
+  public private(set) var scope = MessageSearchScope.everywhere(teamID: nil)
   private var client: MattermostAPIClient?
   private var credential: SessionCredential?
   private var publish: (@MainActor (MattermostChannel) -> Void)?
@@ -43,7 +43,7 @@ import Observation
     openingID = UUID()
     results = []
     submittedTerms = ""
-    teamID = nil
+    scope = .everywhere(teamID: nil)
     isOrSearch = false
     page = 0
     hasNext = false
@@ -73,10 +73,14 @@ import Observation
   }
 
   public func search(_ terms: String, teamID: String? = nil, isOrSearch: Bool = false) async {
+    await search(terms, scope: .everywhere(teamID: teamID), isOrSearch: isOrSearch)
+  }
+
+  public func search(_ terms: String, scope: MessageSearchScope, isOrSearch: Bool = false) async {
     clearSearch()
     submittedTerms = terms
     self.isOrSearch = isOrSearch
-    self.teamID = teamID
+    self.scope = scope
     await load(page: 0)
   }
 
@@ -100,11 +104,13 @@ import Observation
     defer { if requestID == request { isSearching = false } }
     do {
       let response = try await client.searchPosts(
-        terms: submittedTerms, teamID: teamID, page: requestedPage, isOrSearch: isOrSearch,
-        token: credential.token)
+        terms: scope.terms(for: submittedTerms), teamID: scope.teamID, page: requestedPage,
+        isOrSearch: isOrSearch, token: credential.token)
       guard current == generation, requestID == request, !Task.isCancelled else { return }
       var ids: Set<String> = []
-      let incoming = response.orderedPosts.filter { $0.deleteAt == 0 && ids.insert($0.id).inserted }
+      let incoming = response.orderedPosts.filter {
+        $0.deleteAt == 0 && scope.contains($0) && ids.insert($0.id).inserted
+      }
       if requestedPage > page, Set(incoming.map(\.id)) == Set(results.map(\.id)) {
         hasNext = false
         message = "This server returned the same page. Refine your search to find more messages."
@@ -119,8 +125,11 @@ import Observation
     }
   }
 
-  public func open(_ result: MattermostPost) async -> Bool {
-    guard !isOpening, let client, let credential else { return false }
+  public func open(_ result: MattermostPost) async -> Bool { await open(postID: result.id) != nil }
+
+  /// Revalidates a post by ID, selects its channel, and focuses it in bounded context.
+  @discardableResult public func open(postID: String) async -> MattermostPost? {
+    guard !isOpening, let client, let credential else { return nil }
     let current = generation
     let request = UUID()
     openingID = request
@@ -134,10 +143,10 @@ import Observation
       }
     }
     do {
-      let post = try await client.post(id: result.id, token: credential.token)
+      let post = try await client.post(id: postID, token: credential.token)
       let channel = try await client.channel(id: post.channelID, token: credential.token)
       let posts = try await client.postsAround(post, token: credential.token)
-      guard current == generation, openingID == request, !Task.isCancelled else { return false }
+      guard current == generation, openingID == request, !Task.isCancelled else { return nil }
       var accepted = Dictionary(uniqueKeysWithValues: posts.map { ($0.id, $0) })
       for (id, change) in openingChanges where accepted[id] != nil {
         if change.deleted {
@@ -150,11 +159,11 @@ import Observation
       context = accepted.values.sorted { ($0.createAt, $0.id) < ($1.createAt, $1.id) }
       focusedPostID = post.id
       contextChannelID = post.channelID
-      return true
+      return post
     } catch {
-      guard current == generation, openingID == request, !Task.isCancelled else { return false }
+      guard current == generation, openingID == request, !Task.isCancelled else { return nil }
       handle(error, fallback: "Message is unavailable or could not be opened. Try again.")
-      return false
+      return nil
     }
   }
 

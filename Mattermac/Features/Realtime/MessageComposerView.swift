@@ -9,6 +9,9 @@ struct MessageComposerView: View {
   var rootID: String = ""
   /// Conversation posts searched when Up arrow in an empty composer edits the latest own message.
   var editablePosts: () -> [MattermostPost] = { [] }
+  /// Emoji picker sources; the emoji button is hidden without them.
+  var reactions: ReactionSession? = nil
+  var emoji: MessageEmojiStore? = nil
   @AppStorage("sendWithEnter") private var sendWithEnter = false
   @State private var retryID: UUID?
   @State private var choosingFiles = false
@@ -18,6 +21,13 @@ struct MessageComposerView: View {
   @State private var selectedSuggestion = 0
   /// Caret for the next programmatic text change, such as an accepted mention.
   @State private var pendingCaret: Int?
+  /// Last editor selection; the picker popover takes focus, so inserts reuse it.
+  @State private var selection: Range<Int>?
+
+  private var endSelection: Range<Int> {
+    let length = (composition.text as NSString).length
+    return length..<length
+  }
 
   private var available: Bool {
     composition.channelID == channelID && composition.rootID == rootID
@@ -152,7 +162,8 @@ struct MessageComposerView: View {
         caretChanged: { text, caret in
           pendingCaret = nil
           composition.updateMentions(text, caret: caret)
-        }
+        },
+        selectionChanged: { selection = $0 }
       )
       .frame(height: 80)
       .background { ChatColorFill(.bubble, in: RoundedRectangle(cornerRadius: 10)) }
@@ -175,6 +186,15 @@ struct MessageComposerView: View {
         Button("Attach files…", systemImage: "paperclip") { choosingFiles = true }
           .labelStyle(.iconOnly).help("Attach files")
           .disabled(!available || composition.isUploading)
+        if let reactions {
+          EmojiInsertButton(session: reactions, emoji: emoji) { name in
+            let result = EmojiInsertion.insert(
+              name, into: composition.text, selection: selection ?? endSelection)
+            pendingCaret = result.caret
+            composition.updateText(result.text)
+          }
+          .disabled(!available)
+        }
         Text(
           showsSaving
             ? "Saving draft…"
@@ -250,6 +270,8 @@ struct ComposerTextView: NSViewRepresentable {
   var placeCaret: Int? = nil
   /// Editor text and UTF-16 caret after every edit or selection change.
   var caretChanged: (String, Int) -> Void = { _, _ in }
+  /// UTF-16 selection after every edit or selection change, for inserts from outside the editor.
+  var selectionChanged: (Range<Int>) -> Void = { _ in }
   @Environment(\.isEnabled) private var isEnabled
 
   func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -324,7 +346,11 @@ struct ComposerTextView: NSViewRepresentable {
       let text = editor.string
       let caret = range.length == 0 ? range.location : -1
       let report = parent.caretChanged
-      Task { report(text, caret) }
+      let select = parent.selectionChanged
+      Task {
+        report(text, caret)
+        select(range.location..<(range.location + range.length))
+      }
     }
   }
 }
@@ -400,6 +426,25 @@ final class AttachmentTextView: NSTextView {
       return true
     }
     return super.performDragOperation(sender)
+  }
+}
+
+/// Opens the emoji picker for message text; the editor inserts the chosen `:name:` shortcode.
+struct EmojiInsertButton: View {
+  let session: ReactionSession
+  let emoji: MessageEmojiStore?
+  let insert: (String) -> Void
+  @State private var picking = false
+
+  var body: some View {
+    Button("Insert emoji", systemImage: "face.smiling") { picking = true }
+      .labelStyle(.iconOnly).help("Insert emoji")
+      .popover(isPresented: $picking) {
+        ReactionPickerView(session: session, emoji: emoji, title: "Insert emoji") { name in
+          picking = false
+          insert(name)
+        }
+      }
   }
 }
 

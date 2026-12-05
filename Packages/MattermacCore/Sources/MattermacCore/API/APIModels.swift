@@ -132,11 +132,19 @@ public struct MattermostTeam: Codable, Sendable, Equatable, Identifiable {
   public let id: String
   public let name: String
   public let displayName: String
+  public var teamDescription: String? = nil
+  /// `O` for open teams, `I` for invite-only.
+  public var type: String? = nil
+  public var allowOpenInvite: Bool? = nil
 
   enum CodingKeys: String, CodingKey {
-    case id, name
+    case id, name, type
     case displayName = "display_name"
+    case teamDescription = "description"
+    case allowOpenInvite = "allow_open_invite"
   }
+
+  public var isOpen: Bool { allowOpenInvite ?? (type == "O") }
 }
 
 public struct MattermostChannel: Codable, Sendable, Equatable, Identifiable {

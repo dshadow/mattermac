@@ -410,7 +410,8 @@ public struct MattermostAPIClient: Sendable {
       .leaveChannel, .savePreferences, .setStatus, .setCustomStatus, .clearCustomStatus,
       .updateChannelNotifyProps, .addChannelMember, .removeChannelMember,
       .updateChannelMemberRoles, .patchChannel, .updateChannelPrivacy, .executeCommand,
-      .markThreadRead, .followThread, .unfollowThread,
+      .markThreadRead, .followThread, .unfollowThread, .joinTeam, .leaveTeam, .patchTeam,
+      .createTeam,
     ].contains(
       operation)
     var request = URLRequest(
@@ -428,14 +429,14 @@ public struct MattermostAPIClient: Sendable {
     if [
       .editPost, .savePreferences, .setStatus, .setCustomStatus, .updateChannelNotifyProps,
       .updateChannelMemberRoles, .patchChannel, .updateChannelPrivacy, .markThreadRead,
-      .followThread,
+      .followThread, .patchTeam,
     ]
     .contains(operation) {
       request.httpMethod = "PUT"
     }
     if [
       .deletePost, .removeReaction, .leaveChannel, .removeChannelMember, .clearCustomStatus,
-      .unfollowThread,
+      .unfollowThread, .leaveTeam,
     ]
     .contains(operation) {
       request.httpMethod = "DELETE"

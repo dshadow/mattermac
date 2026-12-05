@@ -112,6 +112,9 @@ struct MessageTimelineView: View {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(post.message, forType: .string)
                   }
+                  if !post.isSystem, let url = realtime.permalink(for: post) {
+                    Button("Copy link") { MessageLinks.copy(url) }
+                  }
                   if !post.isSystem {
                     Button("Open thread") { openThread(post) }
                   }
@@ -241,7 +244,9 @@ struct MessageTimelineView: View {
         set: { if $0 == nil { realtime.composition.cancelEditing() } }
       )
     ) { post in
-      MessageEditView(composition: realtime.composition, post: post)
+      MessageEditView(
+        composition: realtime.composition, post: post, reactions: realtime.reactions,
+        emoji: realtime.messageEmoji)
     }
     .alert(
       "Delete message?",

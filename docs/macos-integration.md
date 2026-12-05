@@ -10,8 +10,8 @@ currently have one owner and must not compete across windows.
 
 | Action | Shortcut |
 | --- | --- |
-| Find joined channel/conversation in current team | Command-F |
-| Global message search | Shift-Command-F |
+| Find joined channel/conversation in current team | Shift-Command-F |
+| Message search (current conversation or thread window) | Command-F |
 | Next/previous conversation | Option-Command-Down/Up |
 | Focus teams/channels | Option-Command-1/2 |
 | New direct/group conversation | Shift-Command-N |
@@ -22,7 +22,8 @@ currently have one owner and must not compete across windows.
 
 Channel filtering includes direct/group conversations across teams, matches channel
 names and displayed conversation titles, and makes no network requests. Return opens
-the first match; Escape clears the filter and returns focus to the channel list.
+the first match and closes the filter; Escape clears and closes it. The filter field
+stays hidden until Shift-Command-F and closes when it loses focus while empty.
 Changing teams clears the filter. Conversation cycling follows the complete grouped
 sidebar order, including conversations hidden by the filter.
 
@@ -40,8 +41,9 @@ MIT license credit. System colors and tint follow appearance and accent preferen
 the native editor uses semantic text/caret colors and a transparent background.
 Settings > Colors holds one sRGB color per Light and Dark mode for four roles
 (`ChatColorRole`), stored as `#RRGGBB`; malformed values fall back to the built-in
-colors. Conversation paints the channel and thread panes, the channel header and
-the window toolbar; Channel list paints the team and channel columns; Message
+colors. Conversation paints the channel and thread panes and the window toolbar;
+Channel list paints the sidebar (team rail and channel list share one column, with
+account status and the sidebar toggle in its toolbar section); Message
 bubbles paints other people's bubbles and the composer field; My message bubbles
 paints your own. Optional bubble mode draws each non-system message in a rounded
 bubble with the time inside; the last bubble of an author run gets a tail and the

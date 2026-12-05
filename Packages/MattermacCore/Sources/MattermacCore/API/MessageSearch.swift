@@ -65,6 +65,8 @@ extension MattermostAPIClient {
           query: [
             URLQueryItem(name: direction, value: post.id),
             URLQueryItem(name: "per_page", value: "25"),
+            // Otherwise the page also carries every reply of each thread it touches.
+            URLQueryItem(name: "skipFetchThreads", value: "true"),
           ], token: token))
       guard page.posts.count <= 50,
         page.posts.values.allSatisfy({ $0.channelID == post.channelID })

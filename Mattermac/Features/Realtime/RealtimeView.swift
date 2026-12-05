@@ -43,7 +43,8 @@ struct RealtimeView: View {
         Divider()
         MessageComposerView(
           composition: realtime.composition, channelID: channelID,
-          editablePosts: { realtime.synchronization.posts })
+          editablePosts: { realtime.synchronization.posts },
+          reactions: realtime.reactions, emoji: realtime.messageEmoji)
       }
     }
     .chatBackground()

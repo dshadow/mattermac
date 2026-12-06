@@ -35,6 +35,8 @@ struct MessageRowView: View {
   @AppStorage(AppStorageKey.messageBubbles) private var bubbles = true
   @AppStorage(AppStorageKey.ownMessagesOnRight) private var ownOnRight = true
   @State private var hovering = false
+  @State private var expanded = false
+  @State private var collapsible = false
   @Environment(\.messageLinks) private var links
 
   private var usesBubble: Bool { bubbles && !post.isSystem }
@@ -163,6 +165,10 @@ struct MessageRowView: View {
         attachmentsAndReactions
       }
       HStack(spacing: 4) {
+        if collapsible {
+          CollapseToggle(expanded: $expanded, font: .caption2)
+          Text("·")
+        }
         if edited { Text("edited") }
         Text(date, format: .dateTime.hour().minute())
       }
@@ -312,13 +318,18 @@ struct MessageRowView: View {
   }
 
   private var messageContent: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      if !post.message.isEmpty {
-        MessageTextView(message: post.message, emoji: emoji)
-          .foregroundStyle(post.isSystem ? .secondary : .primary)
+    // Bubbles show the toggle on the time line; plain rows keep it under the text.
+    CollapsibleContent(
+      expanded: $expanded, showsToggle: !usesBubble, collapsible: $collapsible
+    ) {
+      VStack(alignment: .leading, spacing: 6) {
+        if !post.message.isEmpty {
+          MessageTextView(message: post.message, emoji: emoji)
+            .foregroundStyle(post.isSystem ? .secondary : .primary)
+        }
+        let cards = post.messageAttachments
+        if !cards.isEmpty { PostAttachmentsView(attachments: cards, emoji: emoji) }
       }
-      let cards = post.messageAttachments
-      if !cards.isEmpty { PostAttachmentsView(attachments: cards, emoji: emoji) }
     }
   }
 

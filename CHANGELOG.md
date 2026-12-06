@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-06
+
+### Changed
+
+- Messages taller than 400 points are shortened with a fade and a Show more
+  button. In bubble mode the button sits next to the message time. Show less
+  shortens the message again.
+
+### Fixed
+
+- Scrolling up past a very long message no longer jumps back to the latest
+  messages.
+
 ## [0.4.0] - 2026-12-05
 
 ### Added
